@@ -3,6 +3,6 @@
 !.env.example
 수행자료/
 평가기준/
-.수행온/
+.local-review-data/
 node_modules/
 .playwright-mcp/

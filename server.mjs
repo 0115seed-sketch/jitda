@@ -10,8 +10,10 @@ const host = previewMode ? '0.0.0.0' : '127.0.0.1';
 const workspaceRoot = path.resolve(process.env.LOCAL_WORKSPACE_DIR || root);
 const materialsRoot = path.join(workspaceRoot, '수행자료');
 const criteriaRoot = path.join(workspaceRoot, '평가기준');
-const metadataRoot = path.join(workspaceRoot, '.수행온');
+const metadataRoot = path.join(workspaceRoot, '.local-review-data');
 const reviewsPath = path.join(metadataRoot, 'reviews.json');
+const gradesPath = path.join(metadataRoot, 'grades.json');
+const mappingsPath = path.join(metadataRoot, 'file-student-mappings.json');
 const maxFileBytes = 100 * 1024 * 1024;
 const maxRequestBytes = maxFileBytes + 1024 * 1024;
 const analysisRequests = new Map();
@@ -46,6 +48,84 @@ async function readReviews() {
 async function saveReviews(reviews) {
   await mkdir(metadataRoot,{recursive:true,mode:0o700});
   await writeFile(reviewsPath,JSON.stringify(reviews,null,2),{mode:0o600});
+}
+
+async function readGrades() {
+  try { const value=JSON.parse(await readFile(gradesPath,'utf8')); return value&&typeof value==='object'&&!Array.isArray(value)?value:{}; }
+  catch(error) { if(error.code==='ENOENT')return{}; throw error; }
+}
+
+async function readMappings() {
+  try { const value=JSON.parse(await readFile(mappingsPath,'utf8')); return value&&typeof value==='object'&&!Array.isArray(value)?value:{}; }
+  catch(error) { if(error.code==='ENOENT')return{}; throw error; }
+}
+
+async function saveMappings(mappings) {
+  await mkdir(metadataRoot,{recursive:true,mode:0o700});
+  await writeFile(mappingsPath,JSON.stringify(mappings,null,2),{mode:0o600});
+}
+
+async function saveGrades(grades) {
+  await mkdir(metadataRoot,{recursive:true,mode:0o700});
+  await writeFile(gradesPath,JSON.stringify(grades,null,2),{mode:0o600});
+}
+
+function parseDelimited(text) {
+  const rows=[]; let row=[],cell='',quoted=false;
+  const delimiter=text.includes('\t')&&!text.split(/\r?\n/,1)[0].includes(',')?'\t':',';
+  for(let i=0;i<text.length;i++){
+    const char=text[i];
+    if(char==='"'){
+      if(quoted&&text[i+1]==='"'){cell+='"';i++}else quoted=!quoted;
+    }else if(char===delimiter&&!quoted){row.push(cell.trim());cell=''}
+    else if((char==='\n'||char==='\r')&&!quoted){if(char==='\r'&&text[i+1]==='\n')i++;row.push(cell.trim());if(row.some(value=>value!==''))rows.push(row);row=[];cell=''}
+    else cell+=char;
+  }
+  row.push(cell.trim());if(row.some(value=>value!==''))rows.push(row);
+  return rows;
+}
+
+function parseRoster(text) {
+  const rows=parseDelimited(text);
+  if(!rows.length)return[];
+  const normalize=value=>String(value||'').replace(/[\s._-]/g,'').toLowerCase();
+  const aliases={className:['반','학급','학급명','class','classname'],studentId:['학번','학생번호','학생id','번호','studentid','id'],name:['이름','성명','학생명','name']};
+  const first=rows[0].map(normalize);
+  const indexes={};
+  for(const [field,names] of Object.entries(aliases))indexes[field]=first.findIndex(value=>names.includes(value));
+  const hasHeader=Object.values(indexes).every(index=>index>=0);
+  const data=hasHeader?rows.slice(1):rows;
+  const fixedIndexes=hasHeader?indexes:{className:0,studentId:1,name:2};
+  const seen=new Set();const roster=[];
+  for(const values of data){
+    const item={className:String(values[fixedIndexes.className]||'').trim(),studentId:String(values[fixedIndexes.studentId]||'').trim(),name:String(values[fixedIndexes.name]||'').trim()};
+    if(!item.className&&!item.studentId&&!item.name)continue;
+    if(!item.className||!item.studentId||!item.name)throw Object.assign(new Error('모든 학생 행에 반, 학번, 이름이 필요합니다.'),{status:400});
+    if(item.className.length>60||item.studentId.length>40||item.name.length>80)throw Object.assign(new Error('명렬표에 너무 긴 항목이 있어요. 반·학번·이름을 확인해 주세요.'),{status:400});
+    const key=`${item.className}\0${item.studentId}`;
+    if(seen.has(key))throw Object.assign(new Error(`중복 학번이 있습니다: ${item.className} · ${item.studentId}`),{status:400});
+    seen.add(key);roster.push(item);
+  }
+  if(!roster.length)throw Object.assign(new Error('명렬표에서 학생 행을 찾지 못했어요.'),{status:400});
+  return roster;
+}
+
+function encodeCsvCell(value) { const text=String(value??'');return /[",\r\n]/.test(text)?`"${text.replaceAll('"','""')}"`:text; }
+
+async function saveCourseRoster(course,roster) {
+  const folder=path.resolve(materialsRoot,course);
+  if(!isWithin(materialsRoot,folder)||folder===materialsRoot)throw Object.assign(new Error('과목 폴더 이름이 올바르지 않습니다.'),{status:400});
+  await mkdir(folder,{recursive:true,mode:0o700});
+  const text=['반,학번,이름',...roster.map(student=>[student.className,student.studentId,student.name].map(encodeCsvCell).join(','))].join('\r\n')+'\r\n';
+  await writeFile(path.join(folder,'명렬표.csv'),text,{mode:0o600});
+}
+
+async function readCourseRoster(course) {
+  try {
+    const file=path.join(materialsRoot,course,'명렬표.csv');
+    const text=await readFile(file,'utf8');
+    return parseRoster(text);
+  } catch(error) { if(error.code==='ENOENT')return[]; throw error; }
 }
 
 function isWithin(parent,child) { const relative=path.relative(parent,child); return relative===''||(!relative.startsWith('..')&&!path.isAbsolute(relative)); }
@@ -89,12 +169,15 @@ function studentHint(filename) {
 }
 
 async function scanWorkspace() {
-  const [materialFiles,criteriaFiles,reviews]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews()]);
+  const [materialFiles,criteriaFiles,reviews,grades,mappings]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews(),readGrades(),readMappings()]);
   const assessments=new Map();
+  const rosters=new Map();
   let courseEntries=[];
   try{courseEntries=await readdir(materialsRoot,{withFileTypes:true})}catch(error){if(error.code!=='ENOENT')throw error}
   for(const courseEntry of courseEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
     const coursePath=path.join(materialsRoot,courseEntry.name);
+    const roster=await readCourseRoster(courseEntry.name);
+    rosters.set(courseEntry.name,roster);
     let assessmentEntries=[];try{assessmentEntries=await readdir(coursePath,{withFileTypes:true})}catch{}
     for(const assessmentEntry of assessmentEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
       const key=Buffer.from(`${courseEntry.name}\0${assessmentEntry.name}`).toString('base64url');
@@ -105,13 +188,25 @@ async function scanWorkspace() {
     const parts=file.relative.split('/');
     if(parts.length<2)continue;
     const [course,assessment,...rest]=parts;
+    if(parts.length===2&&file.name==='명렬표.csv')continue;
     const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
     if(!assessments.has(key))assessments.set(key,{key,course,name:assessment,files:[],classes:new Set(),criteria:[]});
     const item=assessments.get(key);
     const className=rest.length>1?rest[0]:'반 미분류';
     item.classes.add(className);
     const review=reviews[file.relative]||null;
-    item.files.push({id:encodeId(file.relative),relative:file.relative,name:file.name,extension:file.extension,size:file.size,className,student:studentHint(file.name),mtimeMs:file.mtimeMs,review,url:`/api/local-file/${encodeId(file.relative)}`});
+    const studentSearch=rest.slice(1).join('/')+'/'+file.name;
+    const mapping=mappings[file.relative];
+    let student=mapping?(rosters.get(course)||[]).find(item=>item.className===mapping.className&&item.studentId===mapping.studentId):null;
+    if(!student){
+      const candidates=(rosters.get(course)||[]).filter(item=>{
+        if(item.className!==className)return false;
+        const idTokens=studentSearch.split(/[^0-9A-Za-z]+/);
+        return idTokens.includes(item.studentId)||studentSearch.toLowerCase().includes(item.name.toLowerCase());
+      });
+      student=candidates.length===1?candidates[0]:null;
+    }
+    item.files.push({id:encodeId(file.relative),relative:file.relative,name:file.name,extension:file.extension,size:file.size,className,student:student?.name||studentHint(file.name),studentId:student?.studentId||'',rosterMatch:Boolean(student),mtimeMs:file.mtimeMs,review,url:`/api/local-file/${encodeId(file.relative)}`});
   }
   for(const file of criteriaFiles) {
     const parts=file.relative.split('/');
@@ -120,13 +215,68 @@ async function scanWorkspace() {
     const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
     if(assessments.has(key))assessments.get(key).criteria.push({name:file.name,relative:file.relative,extension:file.extension,size:file.size});
   }
-  const list=[...assessments.values()].map(item=>({ ...item,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')) })).sort((a,b)=>a.course.localeCompare(b.course,'ko')||a.name.localeCompare(b.name,'ko'));
-  const courseMap=new Map();
-  for(const item of list) { if(!courseMap.has(item.course))courseMap.set(item.course,[]); courseMap.get(item.course).push(item); }
-  const courses=[...courseMap].map(([name,items])=>({name,assessments:items.map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))}));
+  const list=[...assessments.values()].map(item=>{
+    const roster=rosters.get(item.course)||[];
+    const students=roster.map(student=>{
+      const files=item.files.filter(file=>file.rosterMatch&&file.studentId===student.studentId&&file.className===student.className);
+      const scored=files.filter(file=>file.review);
+      const score=scored.length?Math.round(scored.reduce((sum,file)=>sum+(Number(file.review.score)||0)/(Number(file.review.maxScore)||100),0)/scored.length*100):null;
+      const grade=grades[item.key]?.[`${student.className}\0${student.studentId}`]||null;
+      return {...student,score,gradedFiles:scored.length,fileCount:files.length,totalFiles:files.length,updatedAt:grade?.updatedAt||null};
+    });
+    return {...item,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')),students};
+  }).sort((a,b)=>a.course.localeCompare(b.course,'ko')||a.name.localeCompare(b.name,'ko'));
+  const courseNames=new Set([...courseEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.')).map(entry=>entry.name),...list.map(item=>item.course)]);
+  const courses=[...courseNames].map(name=>({name,roster:rosters.get(name)||[],rosterCount:rosters.get(name)?.length||0,assessments:list.filter(item=>item.course===name).map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
   return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode};
+}
+
+async function syncAssessmentGrades() {
+  const workspace=await scanWorkspace();
+  const grades={};
+  for(const assessment of workspace.assessments){
+    const assessmentGrades={};
+    for(const student of assessment.students){
+      if(!student.gradedFiles||student.score==null)continue;
+      const key=`${student.className}\0${student.studentId}`;
+      assessmentGrades[key]={course:assessment.course,assessment:assessment.name,className:student.className,studentId:student.studentId,name:student.name,score:student.score,maxScore:100,gradedFiles:student.gradedFiles,totalFiles:student.totalFiles,updatedAt:new Date().toISOString()};
+    }
+    if(Object.keys(assessmentGrades).length)grades[assessment.key]=assessmentGrades;
+  }
+  await saveGrades(grades);
+}
+
+async function receiveRoster(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'명렬표는 본인 컴퓨터의 로컬 실행에서만 저장할 수 있습니다.'});
+  const body=await readJson(req);
+  const course=String(body.course||'').trim();
+  if(!course||course==='.'||course==='..'||/[\\/\0]/.test(course)||course.startsWith('.'))return sendJson(res,400,{error:'명렬표를 저장할 과목을 선택해 주세요.'});
+  const roster=parseRoster(String(body.rosterText||''));
+  await saveCourseRoster(course,roster);
+  await syncAssessmentGrades();
+  sendJson(res,200,{course,count:roster.length});
+}
+
+async function updateFileStudent(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'개인 자료의 학생 연결은 로컬 실행에서만 가능합니다.'});
+  const body=await readJson(req);
+  const {relative,absolute}=decodeId(String(body.fileId||''));
+  const parts=relative.split('/');
+  if(parts.length<3)return sendJson(res,400,{error:'반 폴더 안에 있는 자료만 학생과 연결할 수 있습니다.'});
+  const [course,,className]=parts;
+  const roster=await readCourseRoster(course);
+  const info=await stat(absolute);
+  if(!info.isFile())return sendJson(res,404,{error:'자료 파일을 찾을 수 없습니다.'});
+  const mappings=await readMappings();
+  if(!body.studentId){delete mappings[relative];await saveMappings(mappings);await syncAssessmentGrades();return sendJson(res,200,{ok:true,cleared:true})}
+  const student=roster.find(item=>item.className===className&&item.studentId===String(body.studentId));
+  if(!student)return sendJson(res,404,{error:'해당 반의 명렬표에서 학생을 찾지 못했어요.'});
+  mappings[relative]={className,studentId:student.studentId};
+  await saveMappings(mappings);
+  await syncAssessmentGrades();
+  sendJson(res,200,{ok:true,studentId:student.studentId,name:student.name,className});
 }
 
 function htmlToText(html='') {
@@ -188,6 +338,10 @@ async function gradeBatch(req,res) {
   const roots=new Set(selected.map(file=>file.relative.split('/').slice(0,2).join('/')));
   if(roots.size!==1)return sendJson(res,400,{error:'한 번에 같은 과목·수행평가 안의 파일만 선택해 주세요.'});
   const [course,assessment]=selected[0].relative.split('/');
+  const workspace=await scanWorkspace();
+  const matchedFiles=new Map(workspace.assessments.find(item=>item.course===course&&item.name===assessment)?.files.map(file=>[file.id,file])||[]);
+  const unlinked=selected.filter(file=>!matchedFiles.get(file.id)?.rosterMatch);
+  if(unlinked.length)return sendJson(res,409,{error:`선택 파일 ${unlinked.length}개가 명렬표 학생과 연결되지 않았습니다. 파일 목록에서 학생을 먼저 지정해 주세요.`});
   let rubric;
   try{rubric=await getCriteriaFiles(course,assessment)}catch(error){return sendJson(res,error.status||500,{error:error.message})}
   const results=[];
@@ -201,12 +355,29 @@ async function gradeBatch(req,res) {
       const text=await extractText(path.basename(file.relative),bytes,mimeFor(path.extname(file.relative).slice(1).toUpperCase()));
       const review=await solarGrade({text,rubric,filename:'자료'});
       review.fileId=file.id; review.relativePath=file.relative;
+      const matched=matchedFiles.get(file.id);
+      if(matched?.rosterMatch){review.studentId=matched.studentId;review.studentName=matched.student;review.className=matched.className;}
       reviews[file.relative]=review;
       await saveReviews(reviews);
       results.push({id:file.id,review});
     }catch(error){results.push({id:file.id,error:error.message||'채점 중 오류가 발생했습니다.'})}
   }
+  await syncAssessmentGrades();
   sendJson(res,200,{results,completed:results.filter(item=>item.review).length,failed:results.filter(item=>item.error).length});
+}
+
+async function updateGrade(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'개인 점수 수정은 로컬 실행에서만 가능합니다.'});
+  const body=await readJson(req);
+  const {relative}=decodeId(String(body.fileId||''));
+  const reviews=await readReviews();
+  const review=reviews[relative];
+  if(!review)return sendJson(res,404,{error:'먼저 AI 채점을 완료한 자료만 수정할 수 있습니다.'});
+  const maxScore=Number(review.maxScore)||100;const score=Number(body.score);
+  if(!Number.isFinite(score)||score<0||score>maxScore)return sendJson(res,400,{error:`0점부터 ${maxScore}점 사이로 입력해 주세요.`});
+  review.score=Math.round(score);review.teacherNote=String(body.teacherNote||'').slice(0,3000);review.editedAt=new Date().toISOString();
+  await saveReviews(reviews);await syncAssessmentGrades();
+  sendJson(res,200,{ok:true,review});
 }
 
 async function uploadCriteria(req,res) {
@@ -230,18 +401,6 @@ async function uploadCriteria(req,res) {
   if(bytes.length>maxFileBytes)return sendJson(res,413,{error:'기준 문서는 100MB 이하로 올려주세요.'});
   await writeFile(target,bytes,{flag:'wx',mode:0o600});
   sendJson(res,201,{name:path.basename(target),size:bytes.length});
-}
-
-async function saveEditedReview(req,res) {
-  if(previewMode)return sendJson(res,403,{error:'개인 자료 수정은 로컬 실행에서만 가능합니다.'});
-  const body=await readJson(req);
-  const {relative}=decodeId(String(body.fileId||''));
-  const reviews=await readReviews(); const review=reviews[relative];
-  if(!review)return sendJson(res,404,{error:'먼저 AI 채점을 완료한 자료만 수정할 수 있습니다.'});
-  const maxScore=Number(review.maxScore)||100; const score=Number(body.score);
-  if(!Number.isFinite(score)||score<0||score>maxScore)return sendJson(res,400,{error:`0점부터 ${maxScore}점 사이로 입력해 주세요.`});
-  review.score=Math.round(score); review.teacherNote=String(body.teacherNote||'').slice(0,3000); review.editedAt=new Date().toISOString();
-  await saveReviews(reviews); sendJson(res,200,{ok:true,review});
 }
 
 async function serveLocalFile(res,id) {
@@ -272,12 +431,14 @@ const server=http.createServer(async(req,res)=>{
     if(url.pathname==='/api/grade-batch'&&req.method==='POST'){
       const now=Date.now();const key=req.socket.remoteAddress||'unknown';const recent=(analysisRequests.get(key)||[]).filter(time=>now-time<60000);if(recent.length>=20)return sendJson(res,429,{error:'요청이 잠시 많아요. 1분 뒤 다시 시도해 주세요.'});recent.push(now);analysisRequests.set(key,recent);return await gradeBatch(req,res)
     }
+    if(url.pathname==='/api/roster'&&req.method==='POST')return await receiveRoster(req,res);
+    if(url.pathname==='/api/file-student'&&req.method==='PATCH')return await updateFileStudent(req,res);
     if(url.pathname==='/api/criteria'&&req.method==='POST')return await uploadCriteria(req,res);
-    if(url.pathname==='/api/review'&&req.method==='PATCH')return await saveEditedReview(req,res);
+    if(url.pathname==='/api/review'&&req.method==='PATCH')return await updateGrade(req,res);
     if(req.method!=='GET'&&req.method!=='HEAD')return sendJson(res,405,{error:'지원하지 않는 요청입니다.'});
     return await serveStatic(req,res,url.pathname);
   }catch(error){sendJson(res,error.status||500,{error:error.message||'요청을 처리하지 못했어요.'})}
 });
 
 if(!previewMode){await mkdir(materialsRoot,{recursive:true,mode:0o700});await mkdir(criteriaRoot,{recursive:true,mode:0o700});await mkdir(metadataRoot,{recursive:true,mode:0o700})}
-server.listen(port,host,()=>console.log(`수행온 ${previewMode?'미리보기':'로컬'} 서버가 ${host}:${port}에서 준비됐습니다.`));
+server.listen(port,host,()=>console.log(`자료 폴더 ${previewMode?'미리보기':'로컬'} 서버가 ${host}:${port}에서 준비됐습니다.`));
