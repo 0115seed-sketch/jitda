@@ -351,7 +351,7 @@ async function scanWorkspace() {
   const courses=[...courseNames].map(name=>({name,roster:rosters.get(name)||[],rosterCount:rosters.get(name)?.length||0,assessments:list.filter(item=>item.course===name).map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
-  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode,serverVersion:'unlinked-ai-identify-v6'};
+  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,aiConfigured:Boolean(process.env.UPSTAGE_API_KEY),localRun:!previewMode,serverVersion:'secure-ai-settings-v7'};
 }
 
 async function syncAssessmentGrades() {

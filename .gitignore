@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+upstage-key.txt
 수행자료/
 평가기준/
 .local-review-data/
