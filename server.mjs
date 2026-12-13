@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 3000);
@@ -24,6 +25,44 @@ const mimeTypes = { '.html':'text/html; charset=utf-8','.css':'text/css; charset
 function sendJson(res, status, value) {
   res.writeHead(status, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
   res.end(JSON.stringify(value));
+}
+
+function crc32(bytes) {
+  let crc=0xffffffff;
+  for(const byte of bytes){crc^=byte;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0)}
+  return (crc^0xffffffff)>>>0;
+}
+
+function makeZip(entries) {
+  const localParts=[];const centralParts=[];let offset=0;
+  for(const [name,contents] of entries){
+    const filename=Buffer.from(name,'utf8');const raw=Buffer.from(contents,'utf8');const compressed=deflateRawSync(raw);const checksum=crc32(raw);
+    const local=Buffer.alloc(30);local.writeUInt32LE(0x04034b50,0);local.writeUInt16LE(20,4);local.writeUInt16LE(0x0800,6);local.writeUInt16LE(8,8);local.writeUInt32LE(checksum,14);local.writeUInt32LE(compressed.length,18);local.writeUInt32LE(raw.length,22);local.writeUInt16LE(filename.length,26);
+    localParts.push(local,filename,compressed);
+    const central=Buffer.alloc(46);central.writeUInt32LE(0x02014b50,0);central.writeUInt16LE(20,4);central.writeUInt16LE(20,6);central.writeUInt16LE(0x0800,8);central.writeUInt16LE(8,10);central.writeUInt32LE(checksum,16);central.writeUInt32LE(compressed.length,20);central.writeUInt32LE(raw.length,24);central.writeUInt16LE(filename.length,28);central.writeUInt32LE(offset,42);
+    centralParts.push(central,filename);offset+=local.length+filename.length+compressed.length;
+  }
+  const centralDirectory=Buffer.concat(centralParts);const centralOffset=offset;const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(entries.length,8);end.writeUInt16LE(entries.length,10);end.writeUInt32LE(centralDirectory.length,12);end.writeUInt32LE(centralOffset,16);
+  return Buffer.concat([...localParts,centralDirectory,end]);
+}
+
+function xmlEscape(value) { return String(value??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;'); }
+
+function excelColumn(index) { let value=index+1;let label='';while(value){const remainder=(value-1)%26;label=String.fromCharCode(65+remainder)+label;value=Math.floor((value-1)/26)}return label; }
+
+function buildGradeWorkbook(assessment) {
+  const rows=[['반','학번','이름','채점 완료 파일 수','제출 파일 수','수행평가 점수(100점 만점)'],...assessment.students.map(student=>[student.className,student.studentId,student.name,student.gradedFiles||0,student.totalFiles||0,student.score==null?'':student.score])];
+  const sheetRows=rows.map((row,rowIndex)=>`<row r="${rowIndex+1}">${row.map((value,columnIndex)=>{const ref=`${excelColumn(columnIndex)}${rowIndex+1}`;if(typeof value==='number')return`<c r="${ref}" t="n"><v>${value}</v></c>`;return`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(value)}</t></is></c>`}).join('')}</row>`).join('');
+  const sheet=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>${sheetRows}</sheetData><autoFilter ref="A1:F${rows.length}"/></worksheet>`;
+  const book=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${xmlEscape(assessment.name).slice(0,31)}" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+  const entries=[
+    ['[Content_Types].xml','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'],
+    ['_rels/.rels','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml',book],
+    ['xl/_rels/workbook.xml.rels','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
+    ['xl/worksheets/sheet1.xml',sheet],
+  ];
+  return makeZip(entries);
 }
 
 async function readRequest(req, maximum = maxRequestBytes) {
@@ -130,8 +169,14 @@ function parseRoster(text) {
 
 function openFolderInExplorer(res) {
   if(previewMode)return sendJson(res,403,{error:'온라인 미리보기에서는 개인 컴퓨터의 파일 탐색기를 열 수 없습니다. 앱을 jitda-main 폴더에서 로컬 실행해 주세요.'});
-  const command=process.platform==='win32'?'explorer.exe':process.platform==='darwin'?'open':'xdg-open';
-  const child=spawn(command,[workspaceRoot],{detached:true,stdio:'ignore',shell:false});
+  let command,args;
+  if(process.platform==='win32'){
+    const encodedPath=Buffer.from(workspaceRoot,'utf8').toString('base64');
+    const script=`$target=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}')); $leaf=Split-Path -Leaf $target; $shell=New-Object -ComObject Shell.Application; $shell.Open($target); Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ForegroundWindow { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); }'; for($i=0;$i -lt 20;$i++){ $windows=Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*$leaf*" }; if($windows){ $window=$windows | Select-Object -First 1; [void][ForegroundWindow]::ShowWindowAsync($window.MainWindowHandle,9); [void][ForegroundWindow]::SetForegroundWindow($window.MainWindowHandle); break }; Start-Sleep -Milliseconds 200 }`;
+    command='powershell.exe';args=['-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')];
+  }else if(process.platform==='darwin'){command='open';args=['-a','Finder',workspaceRoot]}
+  else{command='xdg-open';args=[workspaceRoot]}
+  const child=spawn(command,args,{detached:true,stdio:'ignore',shell:false,windowsHide:true});
   child.once('error',error=>sendJson(res,500,{error:`파일 탐색기를 열지 못했어요: ${error.message}`}));
   child.once('spawn',()=>{child.unref();sendJson(res,200,{ok:true,folder:workspaceRoot})});
 }
@@ -580,6 +625,17 @@ const server=http.createServer(async(req,res)=>{
   try{
     const url=new URL(req.url,`http://${req.headers.host||'localhost'}`);
     if(url.pathname==='/api/workspace'&&req.method==='GET')return sendJson(res,200,previewMode?{courses:[],assessments:[],assessmentCount:0,courseCount:0,fileCount:0,storageUsedBytes:0,criteriaBytes:0,localRun:false}:await scanWorkspace());
+    if(url.pathname==='/api/grades.xlsx'&&req.method==='GET'){
+      if(previewMode)return sendJson(res,403,{error:'Excel 다운로드는 로컬 실행에서만 가능합니다.'});
+      const key=url.searchParams.get('assessment');
+      const workspace=await scanWorkspace();
+      const assessment=workspace.assessments.find(item=>item.key===key);
+      if(!assessment)return sendJson(res,404,{error:'수행평가를 찾을 수 없습니다.'});
+      const workbook=buildGradeWorkbook(assessment);
+      const filename=`${assessment.course}_${assessment.name}_학생별점수.xlsx`.replace(/[\\/:*?"<>|]/g,'_');
+      res.writeHead(200,{'content-type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','content-length':workbook.length,'content-disposition':`attachment; filename="grades.xlsx"; filename*=UTF-8''${encodeURIComponent(filename)}`,'cache-control':'no-store'});
+      return res.end(workbook);
+    }
     const fileMatch=url.pathname.match(/^\/api\/local-file\/([A-Za-z0-9_-]+)$/);
     if(fileMatch&&req.method==='GET'){if(previewMode)return sendJson(res,403,{error:'온라인 미리보기에서는 로컬 자료 파일에 접근할 수 없습니다.'});return await serveLocalFile(res,fileMatch[1])}
     if(url.pathname==='/api/grade-batch'&&req.method==='POST'){
