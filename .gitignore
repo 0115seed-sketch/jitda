@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
-data/
+수행자료/
+평가기준/
+.수행온/
 node_modules/
 .playwright-mcp/

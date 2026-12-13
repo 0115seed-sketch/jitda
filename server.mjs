@@ -1,293 +1,283 @@
 import http from 'node:http';
-import { mkdir, readFile, stat, statfs, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const previewMode = process.argv.includes('--preview');
 const host = previewMode ? '0.0.0.0' : '127.0.0.1';
-const maxBytes = 100 * 1024 * 1024;
-const dataRoot = path.resolve(process.env.DATA_DIR || path.join(root, 'data'));
-const uploadsRoot = path.join(dataRoot, 'uploads');
-const recordsPath = path.join(dataRoot, 'records.json');
+const workspaceRoot = path.resolve(process.env.LOCAL_WORKSPACE_DIR || root);
+const materialsRoot = path.join(workspaceRoot, '수행자료');
+const criteriaRoot = path.join(workspaceRoot, '평가기준');
+const metadataRoot = path.join(workspaceRoot, '.수행온');
+const reviewsPath = path.join(metadataRoot, 'reviews.json');
+const maxFileBytes = 100 * 1024 * 1024;
+const maxRequestBytes = maxFileBytes + 1024 * 1024;
 const analysisRequests = new Map();
-const mimeTypes = {
-  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8', '.pdf': 'application/pdf',
-};
+const extensions = new Set(['pdf','hwp','hwpx','doc','docx','xls','xlsx','ppt','pptx','txt','md','csv','tsv','png','jpg','jpeg','webp','gif','bmp','tif','tiff','heic','mp4','mov','webm','avi','m4v','mp3','wav','m4a']);
+const mimeTypes = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.pdf':'application/pdf' };
 
-function sendJson(res, status, data) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(data));
+function sendJson(res, status, value) {
+  res.writeHead(status, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
+  res.end(JSON.stringify(value));
 }
 
-async function readRequest(req) {
-  const parts = [];
-  let size = 0;
-  for await (const part of req) {
-    size += part.length;
-    if (size > maxBytes) throw Object.assign(new Error('파일이 100MB를 넘습니다.'), { status: 413 });
-    parts.push(part);
+async function readRequest(req, maximum = maxRequestBytes) {
+  const chunks=[]; let size=0;
+  for await (const chunk of req) {
+    size+=chunk.length;
+    if (size>maximum) throw Object.assign(new Error('요청 파일이 너무 큽니다.'),{status:413});
+    chunks.push(chunk);
   }
-  return Buffer.concat(parts);
+  return Buffer.concat(chunks);
 }
 
-async function getRecords() {
-  try {
-    const records = JSON.parse(await readFile(recordsPath, 'utf8'));
-    return Array.isArray(records) ? records : [];
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  }
+async function readJson(req) {
+  try { return JSON.parse((await readRequest(req, 2*1024*1024)).toString('utf8')); }
+  catch (error) { if (error.status) throw error; throw Object.assign(new Error('요청 내용을 읽지 못했어요.'),{status:400}); }
 }
 
-async function saveRecords(records) {
-  await writeFile(recordsPath, JSON.stringify(records, null, 2), { mode: 0o600 });
+async function readReviews() {
+  try { const value=JSON.parse(await readFile(reviewsPath,'utf8')); return value&&typeof value==='object'&&!Array.isArray(value)?value:{}; }
+  catch (error) { if(error.code==='ENOENT')return{}; throw error; }
 }
 
-function publicRecord(record) {
-  const { storageName, ...safe } = record;
-  return { ...safe, fileUrl: `/api/files/${record.id}/content` };
+async function saveReviews(reviews) {
+  await mkdir(metadataRoot,{recursive:true,mode:0o700});
+  await writeFile(reviewsPath,JSON.stringify(reviews,null,2),{mode:0o600});
 }
 
-function safeExtension(filename) {
-  const ext = path.extname(filename).toLowerCase();
-  return /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : '.bin';
+function isWithin(parent,child) { const relative=path.relative(parent,child); return relative===''||(!relative.startsWith('..')&&!path.isAbsolute(relative)); }
+function encodeId(relative) { return Buffer.from(relative).toString('base64url'); }
+function decodeId(id) {
+  if(!/^[a-zA-Z0-9_-]{1,1500}$/.test(id))throw Object.assign(new Error('자료 경로가 올바르지 않습니다.'),{status:400});
+  const relative=Buffer.from(id,'base64url').toString();
+  const absolute=path.resolve(materialsRoot,relative);
+  if(!relative||relative.split(/[\\/]/).some(part=>!part||part==='..'||part.startsWith('.'))||!isWithin(materialsRoot,absolute))throw Object.assign(new Error('자료 경로가 올바르지 않습니다.'),{status:400});
+  return {relative,absolute};
 }
 
-async function storageInfo(records) {
-  const usage = records.reduce((sum, record) => sum + (Number(record.fileSize) || 0), 0);
-  try {
-    const disk = await statfs(dataRoot);
-    const diskTotalBytes = Number(disk.blocks) * Number(disk.bsize);
-    const diskAvailableBytes = Number(disk.bavail) * Number(disk.bsize);
-    return { storageMode: 'local', storageUsedBytes: usage, diskTotalBytes, diskAvailableBytes };
-  } catch {
-    return { storageMode: 'local', storageUsedBytes: usage, diskTotalBytes: null, diskAvailableBytes: null };
-  }
-}
-
-function htmlToText(html = '') {
-  return html
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|h[1-6]|tr|li|div|section)>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'")
-    .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
-}
-
-async function parseDocument(file) {
-  const form = new FormData();
-  form.append('document', new Blob([file.bytes], { type: file.type || 'application/octet-stream' }), file.name);
-  form.append('ocr', 'force');
-  form.append('model', 'document-parse');
-  const response = await fetch('https://api.upstage.ai/v1/document-digitization', {
-    method: 'POST', headers: { authorization: `Bearer ${process.env.UPSTAGE_API_KEY}` },
-    body: form, signal: AbortSignal.timeout(120_000),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = result?.error?.message || result?.message || `문서 인식 요청이 실패했어요 (${response.status}).`;
-    throw Object.assign(new Error(message), { status: 502 });
-  }
-  const text = result?.content?.markdown || result?.content?.text || htmlToText(result?.content?.html || '') ||
-    (Array.isArray(result?.elements) ? result.elements.map(item => htmlToText(item?.content?.html || item?.content?.text || '')).join('\n') : '');
-  if (!text) throw Object.assign(new Error('문서에서 읽을 수 있는 글자를 찾지 못했어요. 선명한 이미지나 PDF인지 확인해 주세요.'), { status: 422 });
-  return text.slice(0, 60_000);
-}
-
-async function gradeWithSolar({ text, studentName, topic }) {
-  const instructions = `당신은 미적분Ⅰ 수행평가에서 교사의 검토를 돕는 보조자입니다. 아래는 OCR로 읽은 학생의 원본 자료입니다. OCR 오류가 있을 수 있으므로 확인할 수 없는 계산이나 내용을 추측하지 마세요. 학생 이름은 출력하지 말고, 학생을 낙인찍거나 단정하지 마세요. 결과는 반드시 JSON 객체 하나로 반환하세요.\n\n평가 기준(100점):\n1) 함수의 극한 문제 해결 30점: 올바르게 해결 30, 과정에 수학적 오류 20, 해결하지 못함 10.\n2) 미분 문제 해결 30점: 올바르게 해결 30, 과정에 수학적 오류 20, 해결하지 못함 10.\n3) 탐구 보고서 40점: 주제 및 선정 이유, 수학 탐구 과정, 결론 및 느낀점의 3개 항목 작성 40, 2개 작성 30, 1개 이하 작성 20.\n항목별 점수는 각각 [30,20,10], [30,20,10], [40,30,20] 중 하나만 제시하세요. 보고서에서 문제 풀이 부분을 찾을 수 없는 경우 해결하지 못함으로 자동 단정하지 말고 해당 부분을 확인하도록 낮은 신뢰도로 표시하세요. 원문 근거가 없으면 '자료에서 확인 어려움'이라고 쓰세요.\n\nJSON 형식: {"summary":"자료 내용 요약 2~3문장","topic":"보고서에서 확인한 탐구 주제 또는 입력된 주제","scores":[30,30,40],"evidence":["극한 풀이에 대한 구체적인 원문 근거와 확인 의견","미분 풀이에 대한 구체적인 원문 근거와 확인 의견","보고서 세 항목의 작성 여부와 원문 근거"],"confidence":"높음|보통|낮음","teacherNote":"교사가 원본에서 추가로 확인할 점"}\n\n학생이 입력한 탐구 주제: ${topic || '입력되지 않음'}\nOCR 원문:\n${text}`;
-  const response = await fetch('https://api.upstage.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: { authorization: `Bearer ${process.env.UPSTAGE_API_KEY}`, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model: 'solar-pro-4', temperature: 0.1, response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: '주어진 근거만 사용해 한국어로 응답하세요. 교사를 위한 참고용이며 최종 판정은 하지 않습니다.' },
-        { role: 'user', content: instructions },
-      ],
-    }),
-    signal: AbortSignal.timeout(120_000),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = result?.error?.message || `Solar 요청이 실패했어요 (${response.status}).`;
-    throw Object.assign(new Error(message), { status: 502 });
-  }
-  const content = result?.choices?.[0]?.message?.content;
-  if (!content) throw Object.assign(new Error('Solar가 채점 의견을 반환하지 않았어요.'), { status: 502 });
-  let parsed;
-  try { parsed = JSON.parse(content); }
-  catch { throw Object.assign(new Error('Solar 응답을 읽지 못했어요. 다시 시도해 주세요.'), { status: 502 }); }
-  const allowed = [[30, 20, 10], [30, 20, 10], [40, 30, 20]];
-  parsed.scores = allowed.map((options, index) => options.includes(Number(parsed.scores?.[index])) ? Number(parsed.scores[index]) : options.at(-1));
-  parsed.evidence = [0, 1, 2].map(index => String(parsed.evidence?.[index] || '원본 자료에서 확인이 필요합니다.').slice(0, 1200));
-  return {
-    summary: String(parsed.summary || '원본 자료를 확인해 주세요.').slice(0, 1800),
-    topic: String(parsed.topic || topic || '탐구 주제 확인 필요').slice(0, 180),
-    scores: parsed.scores, evidence: parsed.evidence,
-    confidence: ['높음', '보통', '낮음'].includes(parsed.confidence) ? parsed.confidence : '낮음',
-    teacherNote: String(parsed.teacherNote || '원본과 대조해 최종 확인해 주세요.').slice(0, 1000),
-  };
-}
-
-async function receiveUpload(req, res) {
-  const body = await readRequest(req);
-  const request = new Request('http://localhost/api/upload', { method: 'POST', headers: req.headers, body });
-  const form = await request.formData();
-  const upload = form.get('file');
-  if (!upload || typeof upload.arrayBuffer !== 'function' || !upload.size) return sendJson(res, 400, { error: '분석할 파일을 선택해 주세요.' });
-  if (upload.size > maxBytes) return sendJson(res, 413, { error: '파일은 100MB 이하로 올려주세요.' });
-  const originalName = path.basename(String(upload.name || '제출자료')).slice(0, 240);
-  const id = randomUUID();
-  const storageName = `${id}${safeExtension(originalName)}`;
-  const bytes = Buffer.from(await upload.arrayBuffer());
-  await mkdir(uploadsRoot, { recursive: true, mode: 0o700 });
-  await writeFile(path.join(uploadsRoot, storageName), bytes, { flag: 'wx', mode: 0o600 });
-  const record = {
-    id,
-    name: String(form.get('studentName') || '이름 미입력').slice(0, 80),
-    className: String(form.get('className') || '2학년 2반').slice(0, 40),
-    topic: String(form.get('topic') || '탐구 주제 미입력').slice(0, 180),
-    file: originalName,
-    type: String(form.get('fileType') || safeExtension(originalName).slice(1).toUpperCase()).slice(0, 10),
-    fileSize: bytes.length,
-    createdAt: new Date().toISOString(),
-    status: '검토 필요',
-    score: 0,
-    scores: [0, 0, 0],
-    evidence: ['교사가 원본과 대조해 확인해 주세요.', '교사가 원본과 대조해 확인해 주세요.', '보고서 항목을 직접 확인해 주세요.'],
-    report: '원본 자료가 로컬 폴더에 저장되었습니다. AI 분석을 하지 않았습니다.',
-    aiGenerated: false,
-    note: '',
-    storageName,
-  };
-  const records = await getRecords();
-  records.unshift(record);
-  await saveRecords(records);
-
-  const wantsAnalysis = form.get('analyze') === 'true';
-  if (wantsAnalysis) {
-    if (!process.env.UPSTAGE_API_KEY) {
-      record.analysisError = '서버에 Upstage API 키가 설정되지 않아 원본만 저장했습니다.';
-    } else if (/\.(mp4|mov|webm|avi|m4v|mp3|wav|m4a)$/i.test(originalName)) {
-      record.analysisError = '영상·음성 자료는 자동 글자 인식 대상이 아니어서 원본만 저장했습니다.';
-    } else {
-      try {
-        const text = await parseDocument({ name: originalName, type: upload.type, bytes });
-        record.extractedText = text;
-        const result = await gradeWithSolar({ text, studentName: record.name, topic: record.topic });
-        Object.assign(record, result, {
-          score: result.scores.reduce((sum, value) => sum + value, 0),
-          report: result.summary,
-          aiGenerated: true,
-          aiModel: 'Upstage Solar Pro 4 + Document Parse',
-        });
-      } catch (error) {
-        record.analysisError = error.message || 'AI 분석에 실패했습니다. 원본은 로컬에 저장했습니다.';
+async function walkFiles(base) {
+  const result=[];
+  async function walk(folder) {
+    let entries;
+    try { entries=await readdir(folder,{withFileTypes:true}); }
+    catch(error) { if(error.code==='ENOENT')return; throw error; }
+    for(const entry of entries) {
+      if(entry.name.startsWith('.'))continue;
+      const full=path.join(folder,entry.name);
+      if(entry.isDirectory()) await walk(full);
+      else if(entry.isFile()) {
+        const extension=path.extname(entry.name).slice(1).toLowerCase();
+        if(!extensions.has(extension))continue;
+        const info=await stat(full);
+        result.push({full,relative:path.relative(base,full).split(path.sep).join('/'),name:entry.name,extension:extension.toUpperCase(),size:info.size,mtimeMs:info.mtimeMs});
+        if(result.length>=30000)return;
       }
+      if(result.length>=30000)return;
     }
-    if (record.analysisError) record.report = `AI 검토 초안을 만들지 못했습니다. 원본은 이 컴퓨터에 저장했습니다. ${record.analysisError}`;
   }
-  await saveRecords(records);
-  sendJson(res, 201, { record: publicRecord(record), saved: true, analysisRequested: wantsAnalysis });
+  await walk(base);
+  return result;
 }
 
-async function updateRecord(req, res, id) {
-  const bytes = await readRequest(req);
-  let changes;
-  try { changes = JSON.parse(bytes.toString('utf8')); }
-  catch { return sendJson(res, 400, { error: '수정 내용을 읽지 못했어요.' }); }
-  const records = await getRecords();
-  const record = records.find(item => item.id === id);
-  if (!record) return sendJson(res, 404, { error: '자료를 찾을 수 없습니다.' });
-  if (Array.isArray(changes.scores) && changes.scores.length === 3) {
-    const limits = [30, 30, 40];
-    record.scores = changes.scores.map((score, index) => Math.max(0, Math.min(limits[index], Number(score) || 0)));
-    record.score = record.scores.reduce((sum, score) => sum + score, 0);
+function studentHint(filename) {
+  const base=path.basename(filename,path.extname(filename));
+  const match=base.match(/^(\d{4,})[_\s-]+(.+?)(?:[_\s-]+(?:극한|미분|보고서|탐구|풀이).*)?$/);
+  return match?`${match[1]} ${match[2]}`:'';
+}
+
+async function scanWorkspace() {
+  const [materialFiles,criteriaFiles,reviews]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews()]);
+  const assessments=new Map();
+  let courseEntries=[];
+  try{courseEntries=await readdir(materialsRoot,{withFileTypes:true})}catch(error){if(error.code!=='ENOENT')throw error}
+  for(const courseEntry of courseEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
+    const coursePath=path.join(materialsRoot,courseEntry.name);
+    let assessmentEntries=[];try{assessmentEntries=await readdir(coursePath,{withFileTypes:true})}catch{}
+    for(const assessmentEntry of assessmentEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
+      const key=Buffer.from(`${courseEntry.name}\0${assessmentEntry.name}`).toString('base64url');
+      assessments.set(key,{key,course:courseEntry.name,name:assessmentEntry.name,files:[],classes:new Set(),criteria:[]});
+    }
   }
-  if (typeof changes.note === 'string') record.note = changes.note.slice(0, 3000);
-  if (changes.status === '검토 완료' || changes.status === '검토 필요') record.status = changes.status;
-  await saveRecords(records);
-  sendJson(res, 200, { record: publicRecord(record) });
+  for(const file of materialFiles) {
+    const parts=file.relative.split('/');
+    if(parts.length<2)continue;
+    const [course,assessment,...rest]=parts;
+    const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
+    if(!assessments.has(key))assessments.set(key,{key,course,name:assessment,files:[],classes:new Set(),criteria:[]});
+    const item=assessments.get(key);
+    const className=rest.length>1?rest[0]:'반 미분류';
+    item.classes.add(className);
+    const review=reviews[file.relative]||null;
+    item.files.push({id:encodeId(file.relative),relative:file.relative,name:file.name,extension:file.extension,size:file.size,className,student:studentHint(file.name),mtimeMs:file.mtimeMs,review,url:`/api/local-file/${encodeId(file.relative)}`});
+  }
+  for(const file of criteriaFiles) {
+    const parts=file.relative.split('/');
+    if(parts.length<3)continue;
+    const [course,assessment]=parts;
+    const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
+    if(assessments.has(key))assessments.get(key).criteria.push({name:file.name,relative:file.relative,extension:file.extension,size:file.size});
+  }
+  const list=[...assessments.values()].map(item=>({ ...item,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')) })).sort((a,b)=>a.course.localeCompare(b.course,'ko')||a.name.localeCompare(b.name,'ko'));
+  const courseMap=new Map();
+  for(const item of list) { if(!courseMap.has(item.course))courseMap.set(item.course,[]); courseMap.get(item.course).push(item); }
+  const courses=[...courseMap].map(([name,items])=>({name,assessments:items.map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))}));
+  const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
+  const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
+  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode};
 }
 
-async function listFiles(res) {
-  const records = await getRecords();
-  sendJson(res, 200, { records: records.map(publicRecord), ...(await storageInfo(records)) });
+function htmlToText(html='') {
+  return html.replace(/<br\s*\/?>/gi,'\n').replace(/<\/(p|h[1-6]|tr|li|div|section)>/gi,'\n').replace(/<[^>]+>/g,' ')
+    .replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&').replace(/&lt;/gi,'<').replace(/&gt;/gi,'>').replace(/&quot;/gi,'"').replace(/&#39;/gi,"'")
+    .replace(/[ \t]+/g,' ').replace(/\n\s*\n+/g,'\n').trim();
 }
 
-async function serveStoredFile(res, id) {
-  const records = await getRecords();
-  const record = records.find(item => item.id === id);
-  if (!record || !record.storageName || !/^[\da-f-]{36}$/i.test(id)) return sendJson(res, 404, { error: '파일을 찾을 수 없습니다.' });
+async function extractText(filename,bytes,mimeType='application/octet-stream') {
+  const extension=path.extname(filename).slice(1).toLowerCase();
+  if(['txt','md','csv','tsv'].includes(extension))return bytes.toString('utf8').slice(0,60000);
+  if(!process.env.UPSTAGE_API_KEY)throw Object.assign(new Error('로컬 서버에 UPSTAGE_API_KEY를 설정해 주세요.'),{status:503});
+  const form=new FormData();
+  form.append('document',new Blob([bytes],{type:mimeType}),`submission.${extension||'bin'}`);
+  form.append('ocr','force'); form.append('model','document-parse');
+  const response=await fetch('https://api.upstage.ai/v1/document-digitization',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`},body:form,signal:AbortSignal.timeout(120000)});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw Object.assign(new Error(result?.error?.message||result?.message||`문서 인식 실패 (${response.status})`),{status:502});
+  const text=result?.content?.markdown||result?.content?.text||htmlToText(result?.content?.html||'')||(Array.isArray(result?.elements)?result.elements.map(item=>htmlToText(item?.content?.html||item?.content?.text||'')).join('\n'):'');
+  if(!text)throw Object.assign(new Error('문서에서 글자를 찾지 못했어요.'),{status:422});
+  return text.slice(0,60000);
+}
+
+async function solarGrade({text,rubric,filename}) {
+  if(!process.env.UPSTAGE_API_KEY)throw Object.assign(new Error('로컬 서버에 UPSTAGE_API_KEY를 설정해 주세요.'),{status:503});
+  const prompt=`학생이 제출한 평가 자료를 아래의 해당 수행평가 기준으로 채점해 주세요. 기준 문서와 학생 자료에 없는 정보는 추측하지 말고, 원문 인용으로 근거를 댑니다. 수학 풀이와 손글씨 OCR에는 오류 가능성이 있음을 고려하되, 근거가 없으면 낮은 신뢰도로 판단합니다. 교사가 결과를 확인·수정할 수 있도록 명확하게 씁니다. 이 분석은 최종 점수 판정이므로 총점과 만점을 산출하고, 실제 기준에 따라 공정하게 채점하세요. 기준이 요구하는 배점이 있으면 그대로 따르며 별도 총점이 없으면 100점 만점으로 판단합니다.\n\n반드시 JSON 하나로 응답: {"score":점수숫자,"maxScore":만점숫자,"rationale":"기준별 채점 요약","evidence":["원문에서 찾은 근거 1","근거 2"],"confidence":"높음|보통|낮음","teacherNote":"교사가 원본에서 확인할 부분"}\n\n평가기준 원문:\n${rubric.slice(0,30000)}\n\n학생 파일명: ${path.basename(filename)}\n학생 자료 OCR 원문:\n${text}`;
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'주어진 평가 기준과 학생 원문만 근거로 한국어 채점 결과를 JSON으로 반환하세요. 학생 신원이나 성격을 추론하지 마세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(120000)});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
+  let parsed;
+  try{parsed=JSON.parse(result?.choices?.[0]?.message?.content||'{}')}catch{throw Object.assign(new Error('Solar 채점 결과를 읽지 못했어요.'),{status:502})}
+  const maxScore=Math.min(10000,Math.max(1,Number(parsed.maxScore)||100));
+  const score=Math.round(Math.min(maxScore,Math.max(0,Number(parsed.score)||0)));
+  return {score,maxScore,rationale:String(parsed.rationale||'평가 기준과 원본을 대조해 확인해 주세요.').slice(0,4000),evidence:Array.isArray(parsed.evidence)?parsed.evidence.slice(0,8).map(value=>String(value).slice(0,1200)):[],confidence:['높음','보통','낮음'].includes(parsed.confidence)?parsed.confidence:'낮음',teacherNote:String(parsed.teacherNote||'').slice(0,2000),aiModel:'Upstage Solar Pro 4 + Document Parse',updatedAt:new Date().toISOString()};
+}
+
+async function getCriteriaFiles(course,assessment) {
+  const folder=path.resolve(criteriaRoot,course,assessment);
+  if(!isWithin(criteriaRoot,folder))throw Object.assign(new Error('평가 기준 폴더 경로가 올바르지 않습니다.'),{status:400});
+  const files=(await walkFiles(folder)).filter(file=>!['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(file.extension.toLowerCase()));
+  if(!files.length)throw Object.assign(new Error(`평가기준/${course}/${assessment}/ 폴더에 기준 문서가 없습니다.`),{status:409});
+  const segments=[];
+  for(const file of files){const bytes=await readFile(file.full);const text=await extractText(file.name,bytes,mimeFor(file.extension));segments.push(`--- 평가 기준 문서 ${segments.length+1} ---\n${text}`)}
+  return segments.join('\n\n').slice(0,30000);
+}
+
+function mimeFor(extension) {
+  return ({PDF:'application/pdf',PNG:'image/png',JPG:'image/jpeg',JPEG:'image/jpeg',WEBP:'image/webp',GIF:'image/gif',BMP:'image/bmp',TXT:'text/plain',CSV:'text/csv',DOC:'application/msword',DOCX:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',XLS:'application/vnd.ms-excel',XLSX:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',PPT:'application/vnd.ms-powerpoint',PPTX:'application/vnd.openxmlformats-officedocument.presentationml.presentation'})[extension]||'application/octet-stream';
+}
+
+async function gradeBatch(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'개인 자료 채점은 본인 컴퓨터의 로컬 실행에서만 가능합니다.'});
+  if(!process.env.UPSTAGE_API_KEY)return sendJson(res,503,{error:'로컬 서버에 Upstage API 키를 설정해 주세요.'});
+  const body=await readJson(req);
+  const ids=Array.isArray(body.fileIds)?[...new Set(body.fileIds)].slice(0,30):[];
+  if(!ids.length)return sendJson(res,400,{error:'채점할 파일을 선택해 주세요.'});
+  const reviews=await readReviews();
+  const selected=ids.map(id=>({id,...decodeId(id)}));
+  const roots=new Set(selected.map(file=>file.relative.split('/').slice(0,2).join('/')));
+  if(roots.size!==1)return sendJson(res,400,{error:'한 번에 같은 과목·수행평가 안의 파일만 선택해 주세요.'});
+  const [course,assessment]=selected[0].relative.split('/');
+  let rubric;
+  try{rubric=await getCriteriaFiles(course,assessment)}catch(error){return sendJson(res,error.status||500,{error:error.message})}
+  const results=[];
+  for(const file of selected){
+    try{
+      const info=await stat(file.absolute);
+      if(!info.isFile())throw new Error('파일을 찾을 수 없습니다.');
+      if(info.size>maxFileBytes)throw new Error('100MB를 넘는 파일은 분석할 수 없습니다.');
+      if(/\.(mp4|mov|webm|avi|m4v|mp3|wav|m4a)$/i.test(file.relative))throw new Error('영상·음성 파일은 현재 자동 채점을 지원하지 않습니다.');
+      const bytes=await readFile(file.absolute);
+      const text=await extractText(path.basename(file.relative),bytes,mimeFor(path.extname(file.relative).slice(1).toUpperCase()));
+      const review=await solarGrade({text,rubric,filename:'자료'});
+      review.fileId=file.id; review.relativePath=file.relative;
+      reviews[file.relative]=review;
+      await saveReviews(reviews);
+      results.push({id:file.id,review});
+    }catch(error){results.push({id:file.id,error:error.message||'채점 중 오류가 발생했습니다.'})}
+  }
+  sendJson(res,200,{results,completed:results.filter(item=>item.review).length,failed:results.filter(item=>item.error).length});
+}
+
+async function uploadCriteria(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'개인 자료는 본인 컴퓨터의 로컬 실행에서만 저장할 수 있습니다.'});
+  const body=await readRequest(req);
+  const form=await new Request('http://localhost/api/criteria',{method:'POST',headers:req.headers,body}).formData();
+  const upload=form.get('file');
+  const course=String(form.get('course')||''); const assessment=String(form.get('assessment')||'');
+  if(!upload||typeof upload.arrayBuffer!=='function'||!upload.size)return sendJson(res,400,{error:'평가 기준 파일을 선택해 주세요.'});
+  for(const part of [course,assessment])if(!part||part==='.'||part==='..'||/[\\/\0]/.test(part)||part.startsWith('.'))return sendJson(res,400,{error:'과목 또는 수행평가 이름이 올바르지 않습니다.'});
+  const extension=path.extname(upload.name).slice(1).toLowerCase();
+  if(!extensions.has(extension)||['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(extension))return sendJson(res,415,{error:'지원되는 평가 기준 문서를 선택해 주세요.'});
+  const destination=path.resolve(criteriaRoot,course,assessment);
+  if(!isWithin(criteriaRoot,destination))return sendJson(res,400,{error:'기준 문서 폴더가 올바르지 않습니다.'});
+  await mkdir(destination,{recursive:true,mode:0o700});
+  const original=path.basename(upload.name).slice(0,200);
+  let target=path.join(destination,original);
+  const extensionWithDot=path.extname(original); const base=path.basename(original,extensionWithDot);
+  let index=2; while(true){try{await stat(target);target=path.join(destination,`${base}-${index++}${extensionWithDot}`)}catch(error){if(error.code==='ENOENT')break;throw error}}
+  const bytes=Buffer.from(await upload.arrayBuffer());
+  if(bytes.length>maxFileBytes)return sendJson(res,413,{error:'기준 문서는 100MB 이하로 올려주세요.'});
+  await writeFile(target,bytes,{flag:'wx',mode:0o600});
+  sendJson(res,201,{name:path.basename(target),size:bytes.length});
+}
+
+async function saveEditedReview(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'개인 자료 수정은 로컬 실행에서만 가능합니다.'});
+  const body=await readJson(req);
+  const {relative}=decodeId(String(body.fileId||''));
+  const reviews=await readReviews(); const review=reviews[relative];
+  if(!review)return sendJson(res,404,{error:'먼저 AI 채점을 완료한 자료만 수정할 수 있습니다.'});
+  const maxScore=Number(review.maxScore)||100; const score=Number(body.score);
+  if(!Number.isFinite(score)||score<0||score>maxScore)return sendJson(res,400,{error:`0점부터 ${maxScore}점 사이로 입력해 주세요.`});
+  review.score=Math.round(score); review.teacherNote=String(body.teacherNote||'').slice(0,3000); review.editedAt=new Date().toISOString();
+  await saveReviews(reviews); sendJson(res,200,{ok:true,review});
+}
+
+async function serveLocalFile(res,id) {
   try {
-    const bytes = await readFile(path.join(uploadsRoot, record.storageName));
-    const ext = safeExtension(record.file).toLowerCase();
-    const contentType = ({ '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime' })[ext] || 'application/octet-stream';
-    res.writeHead(200, { 'content-type': contentType, 'content-length': bytes.length, 'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(record.file)}`, 'cache-control': 'private, max-age=60', 'x-content-type-options': 'nosniff' });
-    res.end(bytes);
-  } catch {
-    sendJson(res, 404, { error: '저장된 원본 파일을 찾을 수 없습니다.' });
-  }
+    const {absolute}=decodeId(id); const info=await stat(absolute);
+    if(!info.isFile())return sendJson(res,404,{error:'파일을 찾을 수 없습니다.'});
+    const extension=path.extname(absolute).toLowerCase(); const bytes=await readFile(absolute);
+    const contentType=({'.pdf':'application/pdf','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.bmp':'image/bmp','.mp4':'video/mp4','.webm':'video/webm','.mov':'video/quicktime'})[extension]||'application/octet-stream';
+    res.writeHead(200,{'content-type':contentType,'content-length':bytes.length,'content-disposition':`inline; filename*=UTF-8''${encodeURIComponent(path.basename(absolute))}`,'cache-control':'private, max-age=30','x-content-type-options':'nosniff'});res.end(bytes);
+  }catch(error){sendJson(res,error.status||404,{error:error.message||'파일을 찾을 수 없습니다.'})}
 }
 
-async function serveStatic(req, res, pathname) {
-  let decodedPath;
-  try { decodedPath = decodeURIComponent(pathname); }
-  catch { return sendJson(res, 400, { error: '잘못된 경로입니다.' }); }
-  if (decodedPath.split('/').some(part => part.startsWith('.')) || decodedPath.split('/').includes('data')) return sendJson(res, 404, { error: '파일을 찾을 수 없습니다.' });
-  let filePath = path.resolve(root, `.${decodedPath === '/' ? '/index.html' : decodedPath}`);
-  const relativePath = path.relative(root, filePath);
-  if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) return sendJson(res, 403, { error: '요청할 수 없는 경로입니다.' });
-  try {
-    const info = await stat(filePath);
-    if (info.isDirectory()) filePath = path.join(filePath, 'index.html');
-    const content = await readFile(filePath);
-    res.writeHead(200, { 'content-type': mimeTypes[path.extname(filePath).toLowerCase()] || 'application/octet-stream', 'cache-control': path.basename(filePath) === 'index.html' ? 'no-store' : 'public, max-age=3600' });
-    res.end(content);
-  } catch {
-    sendJson(res, 404, { error: '파일을 찾을 수 없습니다.' });
-  }
+async function serveStatic(req,res,pathname) {
+  let decoded;try{decoded=decodeURIComponent(pathname)}catch{return sendJson(res,400,{error:'잘못된 경로입니다.'})}
+  if(decoded.split('/').some(part=>part.startsWith('.')))return sendJson(res,404,{error:'파일을 찾을 수 없습니다.'});
+  const absolute=path.resolve(root,`.${decoded==='/'?'/index.html':decoded}`);
+  if(!isWithin(root,absolute))return sendJson(res,403,{error:'요청할 수 없는 경로입니다.'});
+  if([materialsRoot,criteriaRoot,metadataRoot].some(folder=>isWithin(folder,absolute)))return sendJson(res,404,{error:'파일을 찾을 수 없습니다.'});
+  try{let target=absolute;const info=await stat(target);if(info.isDirectory())target=path.join(target,'index.html');const content=await readFile(target);res.writeHead(200,{'content-type':mimeTypes[path.extname(target).toLowerCase()]||'application/octet-stream','cache-control':path.basename(target)==='index.html'?'no-store':'public, max-age=3600'});res.end(content)}catch{sendJson(res,404,{error:'파일을 찾을 수 없습니다.'})}
 }
 
-const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    if (url.pathname === '/api/status' && req.method === 'GET') {
-      const records = await getRecords();
-      return sendJson(res, 200, { aiConnected: Boolean(process.env.UPSTAGE_API_KEY), localRun: !previewMode, ...(await storageInfo(records)) });
+const server=http.createServer(async(req,res)=>{
+  try{
+    const url=new URL(req.url,`http://${req.headers.host||'localhost'}`);
+    if(url.pathname==='/api/workspace'&&req.method==='GET')return sendJson(res,200,previewMode?{courses:[],assessments:[],assessmentCount:0,courseCount:0,fileCount:0,storageUsedBytes:0,criteriaBytes:0,localRun:false}:await scanWorkspace());
+    const fileMatch=url.pathname.match(/^\/api\/local-file\/([A-Za-z0-9_-]+)$/);
+    if(fileMatch&&req.method==='GET'){if(previewMode)return sendJson(res,403,{error:'온라인 미리보기에서는 로컬 자료 파일에 접근할 수 없습니다.'});return await serveLocalFile(res,fileMatch[1])}
+    if(url.pathname==='/api/grade-batch'&&req.method==='POST'){
+      const now=Date.now();const key=req.socket.remoteAddress||'unknown';const recent=(analysisRequests.get(key)||[]).filter(time=>now-time<60000);if(recent.length>=20)return sendJson(res,429,{error:'요청이 잠시 많아요. 1분 뒤 다시 시도해 주세요.'});recent.push(now);analysisRequests.set(key,recent);return await gradeBatch(req,res)
     }
-    if (url.pathname === '/api/files' && req.method === 'GET') return await listFiles(res);
-    const contentMatch = url.pathname.match(/^\/api\/files\/([\da-f-]{36})\/content$/i);
-    if (contentMatch && req.method === 'GET') return await serveStoredFile(res, contentMatch[1]);
-    const updateMatch = url.pathname.match(/^\/api\/files\/([\da-f-]{36})$/i);
-    if (updateMatch && req.method === 'PATCH') {
-      if (previewMode) return sendJson(res, 403, { error: '개인 자료는 사이트 미리보기가 아니라 본인 컴퓨터의 로컬 실행에서만 수정할 수 있어요.' });
-      return await updateRecord(req, res, updateMatch[1]);
-    }
-    if (url.pathname === '/api/upload' && req.method === 'POST') {
-      if (previewMode) return sendJson(res, 403, { error: '현재 사이트 미리보기는 온라인 작업 공간에서 실행 중이에요. 학생 자료 보호를 위해 이 화면에서는 업로드를 막았습니다. 파일을 본인 컴퓨터에 저장하려면 README의 로컬 실행 안내를 따라 실행해 주세요.' });
-      const now = Date.now();
-      const key = req.socket.remoteAddress || 'unknown';
-      const recent = (analysisRequests.get(key) || []).filter(time => now - time < 60_000);
-      if (recent.length >= 20) return sendJson(res, 429, { error: '요청이 잠시 많아요. 1분 뒤 다시 시도해 주세요.' });
-      recent.push(now);
-      analysisRequests.set(key, recent);
-      return await receiveUpload(req, res);
-    }
-    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: '지원하지 않는 요청입니다.' });
-    return await serveStatic(req, res, url.pathname);
-  } catch (error) {
-    sendJson(res, error.status || 500, { error: error.message || '요청을 처리하지 못했어요.' });
-  }
+    if(url.pathname==='/api/criteria'&&req.method==='POST')return await uploadCriteria(req,res);
+    if(url.pathname==='/api/review'&&req.method==='PATCH')return await saveEditedReview(req,res);
+    if(req.method!=='GET'&&req.method!=='HEAD')return sendJson(res,405,{error:'지원하지 않는 요청입니다.'});
+    return await serveStatic(req,res,url.pathname);
+  }catch(error){sendJson(res,error.status||500,{error:error.message||'요청을 처리하지 못했어요.'})}
 });
 
-await mkdir(uploadsRoot, { recursive: true, mode: 0o700 });
-server.listen(port, host, () => console.log(`수행온 ${previewMode ? '미리보기' : '로컬'} 서버가 ${host}:${port}에서 준비됐습니다.`));
+if(!previewMode){await mkdir(materialsRoot,{recursive:true,mode:0o700});await mkdir(criteriaRoot,{recursive:true,mode:0o700});await mkdir(metadataRoot,{recursive:true,mode:0o700})}
+server.listen(port,host,()=>console.log(`수행온 ${previewMode?'미리보기':'로컬'} 서버가 ${host}:${port}에서 준비됐습니다.`));
