@@ -221,7 +221,7 @@ async function openFolderInExplorer(res) {
   let command,args;
   if(process.platform==='win32'){
     command=path.join(process.env.WINDIR||'C:\\Windows','explorer.exe');
-    args=[workspaceRoot];
+    args=['/n,',workspaceRoot];
   }else if(process.platform==='darwin'){command='open';args=['-a','Finder',workspaceRoot]}
   else{command='xdg-open';args=[workspaceRoot]}
   const child=spawn(command,args,{detached:true,stdio:'ignore',shell:false,windowsHide:false});
@@ -413,7 +413,7 @@ async function scanWorkspace() {
   }).sort((a,b)=>a.displayLabel.localeCompare(b.displayLabel,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaLibrary=criteriaFiles.map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
-  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,criteriaLibrary,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'teacher-filters-explorer-v17'};
+  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,criteriaLibrary,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'excel-header-filters-review-layout-v18'};
 }
 
 async function syncAssessmentGrades() {
@@ -537,7 +537,7 @@ async function solarGradeClassBatch({text,rubric,roster,customInstructions=''}) 
   const rosterText=roster.map(student=>`${student.studentId}\t${student.name}`).join('\n');
   const prompt=`아래 OCR 원문은 한 반 학생들의 수행 결과가 함께 들어 있는 하나의 PDF입니다. 원문에서 각 학생의 학번과 이름을 읽어 명렬표와 대조하고, 학생별 자료를 분리해 평가 기준에 따라 채점하세요. 명렬표에 있는 학생은 명렬표의 학번과 이름을 그대로 반환합니다. 명렬표에 없는 학생도 원문에서 학번·이름이 분명히 확인되면 학생별 결과에 포함하고, 반드시 "rosterMatch":false로 표시하세요. 학번이나 이름이 불분명한 사람은 새 학생으로 추측하지 말고 제외하세요. 한 학생의 여러 페이지는 하나로 묶습니다.\n\n평가 기준:\n${rubric.slice(0,24000)}\n\n현재 명렬표(학번\t이름):\n${rosterText}\n\n반드시 JSON 하나로 응답하세요: {"studentResults":[{"studentId":"원문에서 확인한 학번","name":"원문에서 확인한 이름","rosterMatch":true,"score":점수숫자,"maxScore":만점숫자,"rationale":"이 학생의 기준별 판단","evidence":["이 학생 원문에서 찾은 근거"],"confidence":"높음|보통|낮음","teacherNote":"확인할 점"}]}\n\nPDF OCR 원문:\n${text.slice(0,50000)}`;
   const fullPrompt=prompt+customPromptSection(customInstructions);
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표와 대조하고 학생별로 분류합니다. 명렬표에 없는 학생은 원문에서 학번과 이름이 명확히 확인되는 경우에만 신규 후보로 구분하며 절대 명렬표에 추가하지 않습니다. 점수는 근거에 바탕을 둡니다. 한국어 JSON만 반환하세요.'},{role:'user',content:fullPrompt}]}),signal:AbortSignal.timeout(180000)});
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표와 대조해 학생별로 채점합니다. 명렬표에서 확인된 학생은 교사 승인 대기 없이 최종 studentResults에 점수를 반환하며 점수표에 바로 확정 저장합니다. 명렬표에 없는 학생만 원문에서 학번과 이름이 명확히 확인되는 경우 신규 후보로 구분하고, 승인 전에는 명렬표에 추가하지 않습니다. 점수는 근거에 바탕을 둡니다. 한국어 JSON만 반환하세요.'},{role:'user',content:fullPrompt}]}),signal:AbortSignal.timeout(180000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -557,7 +557,7 @@ async function solarGradeClassBatch({text,rubric,roster,customInstructions=''}) 
     if(seen.has(identity))continue;
     const maxScore=Math.min(10000,Math.max(1,Number(raw.maxScore)||100));
     const result={studentId:student?.studentId||id,name:student?.name||String(raw.name).trim().slice(0,80),className:student?.className||roster[0]?.className||'',score:Math.round(Math.min(maxScore,Math.max(0,Number(raw.score)||0))),maxScore,rationale:String(raw.rationale||'').slice(0,3000),evidence:Array.isArray(raw.evidence)?raw.evidence.slice(0,8).map(value=>String(value).slice(0,1000)):[],confidence:['높음','보통','낮음'].includes(raw.confidence)?raw.confidence:'낮음',teacherNote:String(raw.teacherNote||'').slice(0,1500)};
-    if(student){studentResults.push(result)}
+    if(student){studentResults.push({...result,confirmed:true,approvalRequired:false})}
     else pendingStudents.push({...result,approvalRequired:true});
     seen.add(identity);
   }
