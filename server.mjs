@@ -194,6 +194,27 @@ function studentHint(filename) {
   return match?`${match[1]} ${match[2]}`:'';
 }
 
+function isClassFolder(name) {
+  return /^(?:\d+\s*학년\s*)?\d+\s*반$/.test(String(name).trim()) || /^\d+\s*[-–—/_]\s*\d+$/.test(String(name).trim());
+}
+
+function criteriaMapFromFiles(files) {
+  const byCourse=new Map();
+  const byCourseAssessment=new Map();
+  for(const file of files){
+    const parts=file.relative.split('/');
+    if(parts.length===2){
+      if(!byCourse.has(parts[0]))byCourse.set(parts[0],[]);
+      byCourse.get(parts[0]).push(file);
+    }else if(parts.length>=3){
+      const key=`${parts[0]}\0${parts[1]}`;
+      if(!byCourseAssessment.has(key))byCourseAssessment.set(key,[]);
+      byCourseAssessment.get(key).push(file);
+    }
+  }
+  return {byCourse,byCourseAssessment};
+}
+
 async function scanWorkspace() {
   const [materialFiles,criteriaFiles,reviews,grades,mappings]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews(),readGrades(),readMappings()]);
   const assessments=new Map();
@@ -234,12 +255,13 @@ async function scanWorkspace() {
     }
     item.files.push({id:encodeId(file.relative),relative:file.relative,name:file.name,extension:file.extension,size:file.size,className,student:student?.name||studentHint(file.name),studentId:student?.studentId||'',rosterMatch:Boolean(student),mtimeMs:file.mtimeMs,review,url:`/api/local-file/${encodeId(file.relative)}`});
   }
-  for(const file of criteriaFiles) {
-    const parts=file.relative.split('/');
-    if(parts.length<3)continue;
-    const [course,assessment]=parts;
-    const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
-    if(assessments.has(key))assessments.get(key).criteria.push({name:file.name,relative:file.relative,extension:file.extension,size:file.size});
+  const criteriaMaps=criteriaMapFromFiles(criteriaFiles);
+  for(const item of assessments.values()){
+    const currentKey=`${item.course}\0${item.name}`;
+    const matched=[...(criteriaMaps.byCourse.get(item.course)||[]),...(criteriaMaps.byCourseAssessment.get(currentKey)||[])];
+    if(isClassFolder(item.name))for(const [key,files] of criteriaMaps.byCourseAssessment){const [course,folder]=key.split('\0');if(course===item.course&&folder!==item.name&&isClassFolder(folder))matched.push(...files)}
+    const unique=new Map(matched.map(file=>[file.relative,file]));
+    item.criteria=[...unique.values()].map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
   }
   const list=[...assessments.values()].map(item=>{
     const roster=rosters.get(item.course)||[];
@@ -341,12 +363,17 @@ async function solarGrade({text,rubric,filename}) {
 }
 
 async function getCriteriaFiles(course,assessment) {
-  const folder=path.resolve(criteriaRoot,course,assessment);
-  if(!isWithin(criteriaRoot,folder))throw Object.assign(new Error('평가 기준 폴더 경로가 올바르지 않습니다.'),{status:400});
-  const files=(await walkFiles(folder)).filter(file=>!['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(file.extension.toLowerCase()));
-  if(!files.length)throw Object.assign(new Error(`평가기준/${course}/${assessment}/ 폴더에 기준 문서가 없습니다.`),{status:409});
+  const courseFolder=path.resolve(criteriaRoot,course);
+  const assessmentFolder=path.resolve(courseFolder,assessment);
+  if(!isWithin(criteriaRoot,courseFolder)||!isWithin(criteriaRoot,assessmentFolder))throw Object.assign(new Error('평가 기준 폴더 경로가 올바르지 않습니다.'),{status:400});
+  const allFiles=await walkFiles(criteriaRoot);
+  const maps=criteriaMapFromFiles(allFiles);
+  const files=[...(maps.byCourse.get(course)||[]),...(maps.byCourseAssessment.get(`${course}\0${assessment}`)||[])];
+  if(isClassFolder(assessment))for(const [key,siblingFiles] of maps.byCourseAssessment){const [siblingCourse,sibling]=key.split('\0');if(siblingCourse===course&&sibling!==assessment&&isClassFolder(sibling))files.push(...siblingFiles)}
+  const uniqueFiles=[...new Map(files.map(file=>[file.relative,file])).values()].filter(file=>!['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(file.extension.toLowerCase()));
+  if(!uniqueFiles.length)throw Object.assign(new Error(`평가기준/${course}/ 폴더 또는 수행평가 폴더에 기준 문서가 없습니다.`),{status:409});
   const segments=[];
-  for(const file of files){const bytes=await readFile(file.full);const text=await extractText(file.name,bytes,mimeFor(file.extension));segments.push(`--- 평가 기준 문서 ${segments.length+1} ---\n${text}`)}
+  for(const file of uniqueFiles){const bytes=await readFile(file.full);const text=await extractText(file.name,bytes,mimeFor(file.extension));segments.push(`--- 평가 기준 문서 ${segments.length+1} ---\n${text}`)}
   return segments.join('\n\n').slice(0,30000);
 }
 
@@ -417,7 +444,7 @@ async function uploadCriteria(req,res) {
   for(const part of [course,assessment])if(!part||part==='.'||part==='..'||/[\\/\0]/.test(part)||part.startsWith('.'))return sendJson(res,400,{error:'과목 또는 수행평가 이름이 올바르지 않습니다.'});
   const extension=path.extname(upload.name).slice(1).toLowerCase();
   if(!extensions.has(extension)||['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(extension))return sendJson(res,415,{error:'지원되는 평가 기준 문서를 선택해 주세요.'});
-  const destination=path.resolve(criteriaRoot,course,assessment);
+  const destination=path.resolve(criteriaRoot,course,isClassFolder(assessment)?'':assessment);
   if(!isWithin(criteriaRoot,destination))return sendJson(res,400,{error:'기준 문서 폴더가 올바르지 않습니다.'});
   await mkdir(destination,{recursive:true,mode:0o700});
   const original=path.basename(upload.name).slice(0,200);
@@ -427,7 +454,7 @@ async function uploadCriteria(req,res) {
   const bytes=Buffer.from(await upload.arrayBuffer());
   if(bytes.length>maxFileBytes)return sendJson(res,413,{error:'기준 문서는 100MB 이하로 올려주세요.'});
   await writeFile(target,bytes,{flag:'wx',mode:0o600});
-  sendJson(res,201,{name:path.basename(target),size:bytes.length});
+  sendJson(res,201,{name:path.basename(target),size:bytes.length,folder:path.relative(workspaceRoot,destination).split(path.sep).join('/')});
 }
 
 async function serveLocalFile(res,id) {
