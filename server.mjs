@@ -16,6 +16,7 @@ const metadataRoot = path.join(workspaceRoot, '.local-review-data');
 const reviewsPath = path.join(metadataRoot, 'reviews.json');
 const gradesPath = path.join(metadataRoot, 'grades.json');
 const mappingsPath = path.join(metadataRoot, 'file-student-mappings.json');
+const criteriaLinksPath = path.join(metadataRoot, 'assessment-criteria-links.json');
 let runtimeAiKey = process.env.UPSTAGE_API_KEY || '';
 const maxFileBytes = 100 * 1024 * 1024;
 const maxRequestBytes = maxFileBytes + 1024 * 1024;
@@ -124,6 +125,16 @@ async function readGrades() {
 async function readMappings() {
   try { const value=JSON.parse(await readFile(mappingsPath,'utf8')); return value&&typeof value==='object'&&!Array.isArray(value)?value:{}; }
   catch(error) { if(error.code==='ENOENT')return{}; throw error; }
+}
+
+async function readCriteriaLinks() {
+  try { const value=JSON.parse(await readFile(criteriaLinksPath,'utf8')); return value&&typeof value==='object'&&!Array.isArray(value)?value:{}; }
+  catch(error) { if(error.code==='ENOENT')return{}; throw error; }
+}
+
+async function saveCriteriaLinks(links) {
+  await mkdir(metadataRoot,{recursive:true,mode:0o700});
+  await writeFile(criteriaLinksPath,JSON.stringify(links,null,2),{mode:0o600});
 }
 
 async function saveMappings(mappings) {
@@ -327,7 +338,7 @@ function criteriaMapFromFiles(files) {
 }
 
 async function scanWorkspace() {
-  const [materialFiles,criteriaFiles,reviews,grades,mappings]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews(),readGrades(),readMappings()]);
+  const [materialFiles,criteriaFiles,reviews,grades,mappings,criteriaLinks]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews(),readGrades(),readMappings(),readCriteriaLinks()]);
   const specs=new Map();
   let rootEntries=[];
   try{rootEntries=await readdir(materialsRoot,{withFileTypes:true})}catch(error){if(error.code!=='ENOENT')throw error}
@@ -378,7 +389,11 @@ async function scanWorkspace() {
   }
   for(const item of specs.values()){
     if(item.layout==='assessment-root'){
-      item.criteria=criteriaFiles.filter(file=>file.relative.startsWith(`${item.assessmentName}/`)).map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
+      const owned=criteriaFiles.filter(file=>file.relative.startsWith(`${item.assessmentName}/`));
+      const selected=(criteriaLinks[item.key]||[]).map(relative=>criteriaFiles.find(file=>file.relative===relative)).filter(Boolean);
+      const unique=new Map([...owned,...selected].map(file=>[file.relative,file]));
+      const links=criteriaLinks[item.key]||[];
+      item.criteria=[...unique.values()].map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size,selected:true,linked:links.includes(file.relative),owned:file.relative.startsWith(`${item.assessmentName}/`)}));
     }else{
       const maps=criteriaMapFromFiles(criteriaFiles);const matched=[...(maps.byCourse.get(item.course)||[]),...(maps.byCourseAssessment.get(`${item.course}\0${item.name}`)||[])];item.criteria=[...new Map(matched.map(file=>[file.relative,file])).values()].map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
     }
@@ -395,7 +410,8 @@ async function scanWorkspace() {
     return {...item,displayLabel,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')),students,rosterCount:item.roster?.length||0};
   }).sort((a,b)=>a.displayLabel.localeCompare(b.displayLabel,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
-  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'assessment-root-layout-v13'};
+  const criteriaLibrary=criteriaFiles.map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
+  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,criteriaLibrary,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'criteria-library-v15'};
 }
 
 async function syncAssessmentGrades() {
@@ -551,9 +567,13 @@ async function solarGradeClassBatch({text,rubric,roster,customInstructions=''}) 
 
 async function getCriteriaFiles(course,assessment,layout='legacy-course') {
   if(layout==='assessment-root'){
+    const allFiles=await walkFiles(criteriaRoot);
+    const links=await readCriteriaLinks();
+    const assessmentKey=Buffer.from(`\0${assessment}`).toString('base64url');
+    const selected=new Set(links[assessmentKey]||[]);
     const folder=path.resolve(criteriaRoot,assessment);
     if(!isWithin(criteriaRoot,folder))throw Object.assign(new Error('평가 기준 폴더 경로가 올바르지 않습니다.'),{status:400});
-    const files=(await walkFiles(folder)).filter(file=>!['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(file.extension.toLowerCase()));
+    const files=allFiles.filter(file=>file.relative.startsWith(`${assessment}/`)||selected.has(file.relative)).filter(file=>!['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(file.extension.toLowerCase()));
     if(!files.length)throw Object.assign(new Error(`평가기준/${assessment}/ 폴더에 기준 문서가 없습니다.`),{status:409});
     const segments=[];for(const file of files){const bytes=await readFile(file.full);segments.push(`--- 평가 기준 문서 ${segments.length+1} ---\n${await extractText(file.name,bytes,mimeFor(file.extension))}`)}
     return segments.join('\n\n').slice(0,30000);
@@ -718,6 +738,26 @@ async function uploadCriteria(req,res) {
   sendJson(res,201,{name:path.basename(target),size:bytes.length,folder:path.relative(workspaceRoot,destination).split(path.sep).join('/')});
 }
 
+async function setAssessmentCriteria(req,res) {
+  if(previewMode)return sendJson(res,403,{error:'평가기준 연결은 개인 컴퓨터의 로컬 실행에서만 가능합니다.'});
+  const body=await readJson(req);
+  const key=String(body.assessmentKey||'');
+  if(!/^[A-Za-z0-9_-]{1,300}$/.test(key))return sendJson(res,400,{error:'수행평가를 선택해 주세요.'});
+  const workspace=await scanWorkspace();
+  const assessment=workspace.assessments.find(item=>item.key===key);
+  if(!assessment)return sendJson(res,404,{error:'수행평가를 찾을 수 없습니다.'});
+  if(assessment.layout!=='assessment-root')return sendJson(res,409,{error:'기존 폴더 구조의 기준 문서는 현재 폴더 경로에서 읽습니다.'});
+  const allFiles=await walkFiles(criteriaRoot);
+  const available=new Set(allFiles.map(file=>file.relative));
+  const selected=Array.isArray(body.relativePaths)?[...new Set(body.relativePaths.map(value=>String(value)))]:[];
+  if(selected.some(relative=>!available.has(relative)))return sendJson(res,400,{error:'선택한 기준 파일이 평가기준 폴더에서 확인되지 않습니다. 폴더를 다시 읽어주세요.'});
+  const links=await readCriteriaLinks();
+  links[key]=selected.filter(relative=>!relative.startsWith(`${assessment.assessmentName}/`));
+  await saveCriteriaLinks(links);
+  const activeCount=new Set([...allFiles.filter(file=>file.relative.startsWith(`${assessment.assessmentName}/`)).map(file=>file.relative),...links[key]]).size;
+  sendJson(res,200,{ok:true,selectedCount:links[key].length,activeCount});
+}
+
 async function serveLocalFile(res,id) {
   try {
     const {absolute}=decodeId(id); const info=await stat(absolute);
@@ -760,6 +800,7 @@ const server=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/api/roster'&&req.method==='POST')return await receiveRoster(req,res);
     if(url.pathname==='/api/file-student'&&req.method==='PATCH')return await updateFileStudent(req,res);
+    if(url.pathname==='/api/assessment-criteria'&&req.method==='PUT')return await setAssessmentCriteria(req,res);
     if(url.pathname==='/api/approve-student'&&req.method==='POST')return await approvePendingStudent(req,res);
     if(url.pathname==='/api/open-folder'&&(req.method==='GET'||req.method==='POST'))return openFolderInExplorer(res);
     if(url.pathname==='/api/criteria'&&req.method==='POST')return await uploadCriteria(req,res);
