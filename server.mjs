@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +72,7 @@ async function saveGrades(grades) {
 }
 
 function parseDelimited(text) {
+  if(!text.includes(',')&&!text.includes('\t'))return text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean).map(line=>line.split(/\s+/));
   const rows=[]; let row=[],cell='',quoted=false;
   const delimiter=text.includes('\t')&&!text.split(/\r?\n/,1)[0].includes(',')?'\t':',';
   for(let i=0;i<text.length;i++){
@@ -85,6 +87,18 @@ function parseDelimited(text) {
   return rows;
 }
 
+function normalizeClassName(value,studentId='') {
+  const raw=String(value||'').trim();
+  const match=raw.match(/^(\d+)\s*학년\s*(\d+)\s*반$/)||raw.match(/^(\d+)\s*[-–—/_]\s*(\d+)$/);
+  if(match)return `${Number(match[1])}학년 ${Number(match[2])}반`;
+  const digits=String(raw||studentId||'').replace(/\D/g,'');
+  if(raw&&/^\d{4,}$/.test(raw)||!raw&&digits.length>=4){
+    if(digits.length>=5)return `${Number(digits[0])}학년 ${Number(digits.slice(1,3))}반`;
+    if(digits.length===4)return `${Number(digits[0])}학년 ${Number(digits[1])}반`;
+  }
+  return raw;
+}
+
 function parseRoster(text) {
   const rows=parseDelimited(text);
   if(!rows.length)return[];
@@ -93,14 +107,18 @@ function parseRoster(text) {
   const first=rows[0].map(normalize);
   const indexes={};
   for(const [field,names] of Object.entries(aliases))indexes[field]=first.findIndex(value=>names.includes(value));
-  const hasHeader=Object.values(indexes).every(index=>index>=0);
+  const hasHeader=indexes.studentId>=0&&indexes.name>=0;
   const data=hasHeader?rows.slice(1):rows;
-  const fixedIndexes=hasHeader?indexes:{className:0,studentId:1,name:2};
   const seen=new Set();const roster=[];
   for(const values of data){
-    const item={className:String(values[fixedIndexes.className]||'').trim(),studentId:String(values[fixedIndexes.studentId]||'').trim(),name:String(values[fixedIndexes.name]||'').trim()};
+    const plainClassTwoWords=!hasHeader&&values.length>=4&&/^\d+학년$/.test(values[0])&&/^\d+반$/.test(values[1]);
+    const rowIndexes=hasHeader?indexes:(plainClassTwoWords?{className:0,classNameEnd:1,studentId:2,nameStart:3}:values.length>=3?{className:0,studentId:1,nameStart:2}:{className:-1,studentId:0,nameStart:1});
+    const studentId=String(values[rowIndexes.studentId]||'').trim();
+    const rawClass=rowIndexes.classNameEnd===undefined?values[rowIndexes.className]:`${values[rowIndexes.className]||''} ${values[rowIndexes.classNameEnd]||''}`;
+    const rawName=rowIndexes.nameStart===undefined?values[rowIndexes.name]:values.slice(rowIndexes.nameStart).join(' ');
+    const item={className:normalizeClassName(rawClass||'',studentId),studentId,name:String(rawName||'').trim()};
     if(!item.className&&!item.studentId&&!item.name)continue;
-    if(!item.className||!item.studentId||!item.name)throw Object.assign(new Error('모든 학생 행에 반, 학번, 이름이 필요합니다.'),{status:400});
+    if(!item.className||!item.studentId||!item.name)throw Object.assign(new Error('반을 입력하거나, 반 정보를 포함한 학번과 이름을 모두 입력해 주세요.'),{status:400});
     if(item.className.length>60||item.studentId.length>40||item.name.length>80)throw Object.assign(new Error('명렬표에 너무 긴 항목이 있어요. 반·학번·이름을 확인해 주세요.'),{status:400});
     const key=`${item.className}\0${item.studentId}`;
     if(seen.has(key))throw Object.assign(new Error(`중복 학번이 있습니다: ${item.className} · ${item.studentId}`),{status:400});
@@ -108,6 +126,14 @@ function parseRoster(text) {
   }
   if(!roster.length)throw Object.assign(new Error('명렬표에서 학생 행을 찾지 못했어요.'),{status:400});
   return roster;
+}
+
+function openFolderInExplorer(res) {
+  if(previewMode)return sendJson(res,403,{error:'온라인 미리보기에서는 개인 컴퓨터의 파일 탐색기를 열 수 없습니다. 앱을 jitda-main 폴더에서 로컬 실행해 주세요.'});
+  const command=process.platform==='win32'?'explorer.exe':process.platform==='darwin'?'open':'xdg-open';
+  const child=spawn(command,[workspaceRoot],{detached:true,stdio:'ignore',shell:false});
+  child.once('error',error=>sendJson(res,500,{error:`파일 탐색기를 열지 못했어요: ${error.message}`}));
+  child.once('spawn',()=>{child.unref();sendJson(res,200,{ok:true,folder:workspaceRoot})});
 }
 
 function encodeCsvCell(value) { const text=String(value??'');return /[",\r\n]/.test(text)?`"${text.replaceAll('"','""')}"`:text; }
@@ -192,7 +218,7 @@ async function scanWorkspace() {
     const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
     if(!assessments.has(key))assessments.set(key,{key,course,name:assessment,files:[],classes:new Set(),criteria:[]});
     const item=assessments.get(key);
-    const className=rest.length>1?rest[0]:'반 미분류';
+    const className=rest.length>1?normalizeClassName(rest[0]):'반 미분류';
     item.classes.add(className);
     const review=reviews[file.relative]||null;
     const studentSearch=rest.slice(1).join('/')+'/'+file.name;
@@ -265,7 +291,8 @@ async function updateFileStudent(req,res) {
   const {relative,absolute}=decodeId(String(body.fileId||''));
   const parts=relative.split('/');
   if(parts.length<3)return sendJson(res,400,{error:'반 폴더 안에 있는 자료만 학생과 연결할 수 있습니다.'});
-  const [course,,className]=parts;
+  const [course,,rawClassName]=parts;
+  const className=normalizeClassName(rawClassName);
   const roster=await readCourseRoster(course);
   const info=await stat(absolute);
   if(!info.isFile())return sendJson(res,404,{error:'자료 파일을 찾을 수 없습니다.'});
@@ -433,6 +460,7 @@ const server=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/api/roster'&&req.method==='POST')return await receiveRoster(req,res);
     if(url.pathname==='/api/file-student'&&req.method==='PATCH')return await updateFileStudent(req,res);
+    if(url.pathname==='/api/open-folder'&&req.method==='POST')return openFolderInExplorer(res);
     if(url.pathname==='/api/criteria'&&req.method==='POST')return await uploadCriteria(req,res);
     if(url.pathname==='/api/review'&&req.method==='PATCH')return await updateGrade(req,res);
     if(req.method!=='GET'&&req.method!=='HEAD')return sendJson(res,405,{error:'지원하지 않는 요청입니다.'});
