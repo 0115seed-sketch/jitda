@@ -213,18 +213,20 @@ function parseRoster(text) {
   return roster;
 }
 
-function openFolderInExplorer(res) {
-  if(previewMode)return sendJson(res,403,{error:'온라인 미리보기에서는 개인 컴퓨터의 파일 탐색기를 열 수 없습니다. 앱을 jitda-main 폴더에서 로컬 실행해 주세요.'});
+async function openFolderInExplorer(res) {
+  if(previewMode)return sendJson(res,403,{error:'현재 화면은 온라인 미리보기라 선생님 컴퓨터의 파일 탐색기를 열 권한이 없습니다. jitda-main 폴더에서 로컬 실행한 페이지(http://localhost:3000)에서 눌러 주세요.'});
+  let folderInfo;
+  try{folderInfo=await stat(workspaceRoot)}catch(error){return sendJson(res,404,{error:`자료 폴더 경로를 찾지 못했어요: ${workspaceRoot} (${error.message})`})}
+  if(!folderInfo.isDirectory())return sendJson(res,400,{error:`자료 위치가 폴더가 아닙니다: ${workspaceRoot}`});
   let command,args;
   if(process.platform==='win32'){
-    const encodedPath=Buffer.from(workspaceRoot,'utf8').toString('base64');
-    const script=`$target=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}')); $leaf=Split-Path -Leaf $target; $shell=New-Object -ComObject Shell.Application; $shell.Open($target); Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ForegroundWindow { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); }'; for($i=0;$i -lt 20;$i++){ $windows=Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*$leaf*" }; if($windows){ $window=$windows | Select-Object -First 1; [void][ForegroundWindow]::ShowWindowAsync($window.MainWindowHandle,9); [void][ForegroundWindow]::SetForegroundWindow($window.MainWindowHandle); break }; Start-Sleep -Milliseconds 200 }`;
-    command='powershell.exe';args=['-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')];
+    command=path.join(process.env.WINDIR||'C:\\Windows','explorer.exe');
+    args=[workspaceRoot];
   }else if(process.platform==='darwin'){command='open';args=['-a','Finder',workspaceRoot]}
   else{command='xdg-open';args=[workspaceRoot]}
-  const child=spawn(command,args,{detached:true,stdio:'ignore',shell:false,windowsHide:true});
-  child.once('error',error=>sendJson(res,500,{error:`파일 탐색기를 열지 못했어요: ${error.message}`}));
-  child.once('spawn',()=>{child.unref();sendJson(res,200,{ok:true,folder:workspaceRoot})});
+  const child=spawn(command,args,{detached:true,stdio:'ignore',shell:false,windowsHide:false});
+  child.once('error',error=>sendJson(res,500,{error:`파일 탐색기 실행에 실패했어요 (${command}): ${error.message}`}));
+  child.once('spawn',()=>{child.unref();sendJson(res,200,{ok:true,requested:true,folder:workspaceRoot,platform:process.platform,message:'운영체제에 파일 탐색기 열기 요청을 보냈습니다.'})});
 }
 
 function encodeCsvCell(value) { const text=String(value??'');return /[",\r\n]/.test(text)?`"${text.replaceAll('"','""')}"`:text; }
@@ -411,7 +413,7 @@ async function scanWorkspace() {
   }).sort((a,b)=>a.displayLabel.localeCompare(b.displayLabel,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaLibrary=criteriaFiles.map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
-  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,criteriaLibrary,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'criteria-library-v15'};
+  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,criteriaLibrary,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'teacher-filters-explorer-v17'};
 }
 
 async function syncAssessmentGrades() {
