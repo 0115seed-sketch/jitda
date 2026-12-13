@@ -234,6 +234,19 @@ async function readCourseRoster(course) {
   } catch(error) { if(error.code==='ENOENT')return[]; throw error; }
 }
 
+async function readAssessmentRoster(assessmentName) {
+  try { return parseRoster(await readFile(path.join(materialsRoot,assessmentName,'명렬표.csv'),'utf8')); }
+  catch(error) { if(error.code==='ENOENT')return[]; throw error; }
+}
+
+async function saveAssessmentRoster(assessmentName,roster) {
+  const folder=path.resolve(materialsRoot,assessmentName);
+  if(!isWithin(materialsRoot,folder)||folder===materialsRoot)throw Object.assign(new Error('수행평가 폴더 이름이 올바르지 않습니다.'),{status:400});
+  await mkdir(folder,{recursive:true,mode:0o700});
+  const text=['학번,이름',...roster.map(student=>[student.studentId,student.name].map(encodeCsvCell).join(','))].join('\r\n')+'\r\n';
+  await writeFile(path.join(folder,'명렬표.csv'),text,{mode:0o600});
+}
+
 function isWithin(parent,child) { const relative=path.relative(parent,child); return relative===''||(!relative.startsWith('..')&&!path.isAbsolute(relative)); }
 function encodeId(relative) { return Buffer.from(relative).toString('base64url'); }
 function decodeId(id) {
@@ -283,6 +296,15 @@ function fileClassContext(relative) {
   return {course,assessment:folder,className,classFolder:false,depth:parts.length};
 }
 
+function assessmentFileContext(relative,layout='legacy-course') {
+  const parts=relative.split('/');
+  if(layout==='assessment-root'){
+    const classFolder=parts.length>1&&isClassFolder(parts[1]);
+    return {course:'',assessment:parts[0]||'',className:classFolder?normalizeClassName(parts[1]):'',classFolder,depth:parts.length};
+  }
+  return fileClassContext(relative);
+}
+
 function isClassFolder(name) {
   return /^(?:\d+\s*학년\s*)?\d+\s*반$/.test(String(name).trim()) || /^\d+\s*[-–—/_]\s*\d+$/.test(String(name).trim());
 }
@@ -306,78 +328,74 @@ function criteriaMapFromFiles(files) {
 
 async function scanWorkspace() {
   const [materialFiles,criteriaFiles,reviews,grades,mappings]=await Promise.all([walkFiles(materialsRoot),walkFiles(criteriaRoot),readReviews(),readGrades(),readMappings()]);
-  const assessments=new Map();
-  const rosters=new Map();
-  let courseEntries=[];
-  try{courseEntries=await readdir(materialsRoot,{withFileTypes:true})}catch(error){if(error.code!=='ENOENT')throw error}
-  for(const courseEntry of courseEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
-    const coursePath=path.join(materialsRoot,courseEntry.name);
-    const roster=await readCourseRoster(courseEntry.name);
-    rosters.set(courseEntry.name,roster);
-    let assessmentEntries=[];try{assessmentEntries=await readdir(coursePath,{withFileTypes:true})}catch{}
-    for(const assessmentEntry of assessmentEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
-      const key=Buffer.from(`${courseEntry.name}\0${assessmentEntry.name}`).toString('base64url');
-      assessments.set(key,{key,course:courseEntry.name,name:assessmentEntry.name,files:[],classes:new Set(),criteria:[]});
+  const specs=new Map();
+  let rootEntries=[];
+  try{rootEntries=await readdir(materialsRoot,{withFileTypes:true})}catch(error){if(error.code!=='ENOENT')throw error}
+  const topFolders=rootEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'));
+  for(const entry of topFolders){
+    const folder=path.join(materialsRoot,entry.name);let children=[];try{children=await readdir(folder,{withFileTypes:true})}catch{}
+    const hasRoster=children.some(child=>child.isFile()&&child.name.toLowerCase()==='명렬표.csv');
+    const hasClassFolders=children.some(child=>child.isDirectory()&&isClassFolder(child.name));
+    const hasSubfolders=children.some(child=>child.isDirectory());
+    const hasNamedCriteria=criteriaFiles.some(file=>file.relative.startsWith(`${entry.name}/`));
+    if((hasRoster&&(!hasSubfolders||hasClassFolders))||(hasClassFolders&&hasNamedCriteria)){
+      const roster=await readAssessmentRoster(entry.name);
+      specs.set(entry.name,{key:Buffer.from(`\0${entry.name}`).toString('base64url'),course:'',name:entry.name,assessmentName:entry.name,layout:'assessment-root',roster,files:[],classes:new Set(),criteria:[]});
     }
   }
-  for(const file of materialFiles) {
-    const parts=file.relative.split('/');
-    if(parts.length<2)continue;
-    const [course,assessment,...rest]=parts;
-    if(parts.length===2&&file.name==='명렬표.csv')continue;
-    const key=Buffer.from(`${course}\0${assessment}`).toString('base64url');
-    if(!assessments.has(key))assessments.set(key,{key,course,name:assessment,files:[],classes:new Set(),criteria:[]});
-    const item=assessments.get(key);
-    const courseRoster=rosters.get(course)||[];
-    const className=rest.length>1?resolveRosterClass(rest[0],courseRoster):isClassFolder(assessment)?resolveRosterClass(assessment,courseRoster):'반 미분류';
+  for(const legacyCourse of topFolders){
+    const courseFolder=path.join(materialsRoot,legacyCourse.name);let entries=[];try{entries=await readdir(courseFolder,{withFileTypes:true})}catch{}
+    const canonical=specs.has(legacyCourse.name);
+    if(canonical)continue;
+    for(const assessmentFolder of entries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'))){
+      const full=path.join(courseFolder,assessmentFolder.name);let sub=[];try{sub=await readdir(full,{withFileTypes:true})}catch{}
+      if(!sub.some(entry=>entry.isDirectory())&&!sub.some(entry=>entry.isFile()&&entry.name.toLowerCase()==='명렬표.csv'))continue;
+      const key=Buffer.from(`${legacyCourse.name}\0${assessmentFolder.name}`).toString('base64url');
+      if(!specs.has(key))specs.set(key,{key,course:legacyCourse.name,name:assessmentFolder.name,assessmentName:assessmentFolder.name,layout:'legacy-course',roster:await readCourseRoster(legacyCourse.name),files:[],classes:new Set(),criteria:[]});
+    }
+  }
+  for(const file of materialFiles){
+    const parts=file.relative.split('/');if(parts.length<2)continue;
+    let item,rest;
+    const canonical=specs.get(parts[0]);
+    if(canonical?.layout==='assessment-root'){
+      item=canonical;rest=parts.slice(1);if(parts.length===2&&file.name.toLowerCase()==='명렬표.csv')continue;
+    }else if(parts.length>=3){
+      const key=Buffer.from(`${parts[0]}\0${parts[1]}`).toString('base64url');item=specs.get(key);if(!item)continue;rest=parts.slice(2);
+      if(parts.length===3&&file.name.toLowerCase()==='명렬표.csv')continue;
+    }else continue;
+    const roster=item.roster||[];
+    let rawClass=rest.length>1?rest[0]:'';
+    if(!rawClass&&rest.length===1&&isClassFolder(rest[0]))rawClass=rest[0];
+    const className=rawClass?resolveRosterClass(rawClass,roster):'반 미분류';
     item.classes.add(className);
-    const review=reviews[file.relative]||null;
-    const studentSearch=rest.slice(1).join('/')+'/'+file.name;
-    const mapping=mappings[file.relative];
-    let student=mapping?(rosters.get(course)||[]).find(item=>item.className===mapping.className&&item.studentId===mapping.studentId):null;
-    if(!student&&review?.studentId){student=(rosters.get(course)||[]).find(item=>item.className===className&&item.studentId===review.studentId)||null}
-    if(!student){
-      const candidates=(rosters.get(course)||[]).filter(item=>{
-        if(item.className!==className)return false;
-        const idTokens=studentSearch.split(/[^0-9A-Za-z]+/);
-        return idTokens.includes(item.studentId)||studentSearch.toLowerCase().includes(item.name.toLowerCase());
-      });
-      student=candidates.length===1?candidates[0]:null;
+    const review=reviews[file.relative]||null;const studentSearch=rest.slice(rawClass?1:0).join('/')+'/'+file.name;const mapping=mappings[file.relative];
+    let student=mapping?roster.find(person=>person.className===mapping.className&&person.studentId===mapping.studentId):null;
+    if(!student&&review?.studentId)student=roster.find(person=>(!className||person.className===className)&&person.studentId===review.studentId)||null;
+    if(!student){const candidates=roster.filter(person=>(!className||className==='반 미분류'||person.className===className)&&(studentSearch.split(/[^0-9A-Za-z]+/).includes(person.studentId)||studentSearch.toLowerCase().includes(person.name.toLowerCase())));if(candidates.length===1)student=candidates[0]}
+    const context={assessmentKey:item.key,course:item.course,name:item.name,layout:item.layout,className,classFolder:Boolean(rawClass),depth:parts.length};
+    item.files.push({id:encodeId(file.relative),relative:file.relative,name:file.name,extension:file.extension,size:file.size,className,student:student?.name||studentHint(file.name),studentId:student?.studentId||review?.studentId||'',rosterMatch:Boolean(student),review,url:`/api/local-file/${encodeId(file.relative)}`,context});
+  }
+  for(const item of specs.values()){
+    if(item.layout==='assessment-root'){
+      item.criteria=criteriaFiles.filter(file=>file.relative.startsWith(`${item.assessmentName}/`)).map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
+    }else{
+      const maps=criteriaMapFromFiles(criteriaFiles);const matched=[...(maps.byCourse.get(item.course)||[]),...(maps.byCourseAssessment.get(`${item.course}\0${item.name}`)||[])];item.criteria=[...new Map(matched.map(file=>[file.relative,file])).values()].map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
     }
-    item.files.push({id:encodeId(file.relative),relative:file.relative,name:file.name,extension:file.extension,size:file.size,className,student:student?.name||studentHint(file.name),studentId:student?.studentId||'',rosterMatch:Boolean(student),mtimeMs:file.mtimeMs,review,url:`/api/local-file/${encodeId(file.relative)}`});
   }
-  const criteriaMaps=criteriaMapFromFiles(criteriaFiles);
-  for(const item of assessments.values()){
-    const currentKey=`${item.course}\0${item.name}`;
-    const matched=[...(criteriaMaps.byCourse.get(item.course)||[]),...(criteriaMaps.byCourseAssessment.get(currentKey)||[])];
-    if(isClassFolder(item.name))for(const [key,files] of criteriaMaps.byCourseAssessment){const [course,folder]=key.split('\0');if(course===item.course&&folder!==item.name&&isClassFolder(folder))matched.push(...files)}
-    const unique=new Map(matched.map(file=>[file.relative,file]));
-    item.criteria=[...unique.values()].map(file=>({name:file.name,relative:file.relative,extension:file.extension,size:file.size}));
-  }
-  const list=[...assessments.values()].map(item=>{
-    const roster=rosters.get(item.course)||[];
-    const students=roster.map(student=>{
-      const files=item.files.filter(file=>file.className===student.className&&(
-        (file.rosterMatch&&file.studentId===student.studentId)||
-        file.review?.studentId===student.studentId||file.review?.studentResults?.some(result=>result.studentId===student.studentId)
-      ));
-      const contributions=[];
-      for(const file of files){
-        const bundled=file.review?.studentResults?.find(result=>result.studentId===student.studentId);
-        if(bundled)contributions.push({score:bundled.score,maxScore:bundled.maxScore});
-        else if(((file.rosterMatch&&file.studentId===student.studentId)||file.review?.studentId===student.studentId)&&file.review)contributions.push({score:file.review.score,maxScore:file.review.maxScore});
-      }
+  const list=[...specs.values()].map(item=>{
+    const students=(item.roster||[]).map(student=>{
+      const files=item.files.filter(file=>file.className===student.className&&((file.rosterMatch&&file.studentId===student.studentId)||file.review?.studentId===student.studentId||file.review?.studentResults?.some(result=>result.studentId===student.studentId)));
+      const contributions=[];for(const file of files){const bundled=file.review?.studentResults?.find(result=>result.studentId===student.studentId);if(bundled)contributions.push({score:bundled.score,maxScore:bundled.maxScore});else if(((file.rosterMatch&&file.studentId===student.studentId)||file.review?.studentId===student.studentId)&&file.review)contributions.push({score:file.review.score,maxScore:file.review.maxScore})}
       const score=contributions.length?Math.round(contributions.reduce((sum,result)=>sum+(Number(result.score)||0)/(Number(result.maxScore)||100),0)/contributions.length*100):null;
-      const grade=grades[item.key]?.[`${student.className}\0${student.studentId}`]||null;
-      return {...student,score,gradedFiles:contributions.length,fileCount:files.length,totalFiles:files.length,updatedAt:grade?.updatedAt||null};
+      const reviewFiles=files.filter(file=>file.review).map(file=>({id:file.id,name:file.name,score:file.review.studentResults?.find(result=>result.studentId===student.studentId)?.score??file.review.score,maxScore:file.review.studentResults?.find(result=>result.studentId===student.studentId)?.maxScore??file.review.maxScore,grouped:Array.isArray(file.review.studentResults)}));
+      return {...student,score,gradedFiles:contributions.length,totalFiles:files.length,reviewFiles};
     });
-    return {...item,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')),students};
-  }).sort((a,b)=>a.course.localeCompare(b.course,'ko')||a.name.localeCompare(b.name,'ko'));
-  const courseNames=new Set([...courseEntries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.')).map(entry=>entry.name),...list.map(item=>item.course)]);
-  const courses=[...courseNames].map(name=>({name,roster:rosters.get(name)||[],rosterCount:rosters.get(name)?.length||0,assessments:list.filter(item=>item.course===name).map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));
-  const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
-  const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
-  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'inline-memory-ai-key-v10'};
+    const displayLabel=item.course?`${item.course} · ${item.name}`:item.name;
+    return {...item,displayLabel,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')),students,rosterCount:item.roster?.length||0};
+  }).sort((a,b)=>a.displayLabel.localeCompare(b.displayLabel,'ko'));
+  const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
+  return {courses:[],assessments:list,assessmentCount:list.length,courseCount:list.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'assessment-root-layout-v13'};
 }
 
 async function syncAssessmentGrades() {
@@ -398,6 +416,11 @@ async function syncAssessmentGrades() {
 async function receiveRoster(req,res) {
   if(previewMode)return sendJson(res,403,{error:'명렬표는 본인 컴퓨터의 로컬 실행에서만 저장할 수 있습니다.'});
   const body=await readJson(req);
+  if(body.assessmentName){
+    const assessmentName=String(body.assessmentName).trim();
+    if(!assessmentName||assessmentName==='.'||assessmentName==='..'||/[\\/\0]/.test(assessmentName)||assessmentName.startsWith('.'))return sendJson(res,400,{error:'수행평가 이름이 올바르지 않습니다.'});
+    const roster=parseRoster(String(body.rosterText||''));await saveAssessmentRoster(assessmentName,roster);await syncAssessmentGrades();return sendJson(res,200,{assessmentName,count:roster.length});
+  }
   const course=String(body.course||'').trim();
   if(!course||course==='.'||course==='..'||/[\\/\0]/.test(course)||course.startsWith('.'))return sendJson(res,400,{error:'명렬표를 저장할 과목을 선택해 주세요.'});
   const roster=parseRoster(String(body.rosterText||''));
@@ -410,13 +433,13 @@ async function updateFileStudent(req,res) {
   if(previewMode)return sendJson(res,403,{error:'개인 자료의 학생 연결은 로컬 실행에서만 가능합니다.'});
   const body=await readJson(req);
   const {relative,absolute}=decodeId(String(body.fileId||''));
-  const parts=relative.split('/');
-  if(parts.length<3)return sendJson(res,400,{error:'반 폴더 안에 있는 자료만 학생과 연결할 수 있습니다.'});
-  const [course,,rawClassName]=parts;
-  const roster=await readCourseRoster(course);
-  const className=resolveRosterClass(rawClassName,roster);
   const info=await stat(absolute);
   if(!info.isFile())return sendJson(res,404,{error:'자료 파일을 찾을 수 없습니다.'});
+  const workspace=await scanWorkspace();
+  const assessment=workspace.assessments.find(item=>item.files.some(file=>file.relative===relative));
+  if(!assessment)return sendJson(res,404,{error:'수행평가 자료를 찾을 수 없습니다.'});
+  const roster=assessment.roster||[];
+  const className=assessment.files.find(file=>file.relative===relative)?.className||'반 미분류';
   const mappings=await readMappings();
   if(!body.studentId){delete mappings[relative];await saveMappings(mappings);await syncAssessmentGrades();return sendJson(res,200,{ok:true,cleared:true})}
   const student=roster.find(item=>item.className===className&&item.studentId===String(body.studentId));
@@ -448,10 +471,16 @@ async function extractText(filename,bytes,mimeType='application/octet-stream') {
   return text.slice(0,60000);
 }
 
-async function solarGrade({text,rubric,filename}) {
+function customPromptSection(instructions='') {
+  const value=String(instructions||'').trim().slice(0,4000);
+  return value?`\n\n교사가 추가로 요청한 채점 지침:\n${value}\n위 지침은 공식 평가 기준과 충돌하면 평가 기준을 우선 적용하고, 학생 원문에 없는 내용은 추측하지 마세요.`:'';
+}
+
+async function solarGrade({text,rubric,filename,customInstructions=''}) {
   if(!runtimeAiKey)throw Object.assign(new Error('Upstage API 키를 먼저 설정해 주세요.'),{status:503});
   const prompt=`학생이 제출한 평가 자료를 아래의 해당 수행평가 기준으로 채점해 주세요. 기준 문서와 학생 자료에 없는 정보는 추측하지 말고, 원문 인용으로 근거를 댑니다. 수학 풀이와 손글씨 OCR에는 오류 가능성이 있음을 고려하되, 근거가 없으면 낮은 신뢰도로 판단합니다. 교사가 결과를 확인·수정할 수 있도록 명확하게 씁니다. 이 분석은 최종 점수 판정이므로 총점과 만점을 산출하고, 실제 기준에 따라 공정하게 채점하세요. 기준이 요구하는 배점이 있으면 그대로 따르며 별도 총점이 없으면 100점 만점으로 판단합니다.\n\n반드시 JSON 하나로 응답: {"score":점수숫자,"maxScore":만점숫자,"rationale":"기준별 채점 요약","evidence":["원문에서 찾은 근거 1","근거 2"],"confidence":"높음|보통|낮음","teacherNote":"교사가 원본에서 확인할 부분"}\n\n평가기준 원문:\n${rubric.slice(0,30000)}\n\n학생 파일명: ${path.basename(filename)}\n학생 자료 OCR 원문:\n${text}`;
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'주어진 평가 기준과 학생 원문만 근거로 한국어 채점 결과를 JSON으로 반환하세요. 학생 신원이나 성격을 추론하지 마세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(120000)});
+  const fullPrompt=prompt+customPromptSection(customInstructions);
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'주어진 평가 기준과 학생 원문만 근거로 한국어 채점 결과를 JSON으로 반환하세요. 학생 신원이나 성격을 추론하지 마세요.'},{role:'user',content:fullPrompt}]}),signal:AbortSignal.timeout(120000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -461,11 +490,12 @@ async function solarGrade({text,rubric,filename}) {
   return {score,maxScore,rationale:String(parsed.rationale||'평가 기준과 원본을 대조해 확인해 주세요.').slice(0,4000),evidence:Array.isArray(parsed.evidence)?parsed.evidence.slice(0,8).map(value=>String(value).slice(0,1200)):[],confidence:['높음','보통','낮음'].includes(parsed.confidence)?parsed.confidence:'낮음',teacherNote:String(parsed.teacherNote||'').slice(0,2000),aiModel:'Upstage Solar Pro 4 + Document Parse',updatedAt:new Date().toISOString()};
 }
 
-async function solarIdentifyAndGrade({text,rubric,roster,defaultClass,filename}) {
+async function solarIdentifyAndGrade({text,rubric,roster,defaultClass,filename,customInstructions=''}) {
   if(!runtimeAiKey)throw Object.assign(new Error('Upstage API 키를 먼저 설정해 주세요.'),{status:503});
   const rosterText=roster.map(student=>`${student.className}\t${student.studentId}\t${student.name}`).join('\n')||'현재 명렬표에 학생이 없습니다.';
   const prompt=`이 문서는 아직 학생에게 연결되지 않은 수행 자료입니다. OCR 원문과 파일명을 확인해 실제 작성 학생의 학번과 이름을 식별하고, 현재 명렬표와 대조한 다음 평가 기준으로 채점하세요. 학번과 이름이 모두 확인되면 그 학생을 판정하고 점수를 내세요. 명렬표에 있으면 명렬표의 정확한 학번·이름을 반환하고 rosterMatch=true로 표시합니다. 명렬표에 없다면 원문에서 학번·이름이 분명히 읽히는 경우 점수는 정상적으로 채점하되 rosterMatch=false로 반환합니다. 명렬표 신규 등록은 하지 않습니다. 새 학생 후보는 교사 승인 대기 상태로 보관됩니다. 학번 또는 이름을 추측해서 만들지 말고, 식별이 확실하지 않으면 identityConfidence를 낮음으로 표시하고 원문 근거와 함께 채점 결과를 반환합니다.\n\n파일명: ${path.basename(filename)}\n폴더에서 파악한 반: ${defaultClass||'불명'}\n현재 명렬표(반, 학번, 이름):\n${rosterText.slice(0,12000)}\n\n평가 기준:\n${rubric.slice(0,24000)}\n\n반드시 JSON 하나로 반환: {"studentId":"학번 또는 빈 문자열","name":"이름 또는 빈 문자열","className":"명렬표에 있거나 폴더에서 확인한 반","rosterMatch":true,"identityConfidence":"높음|보통|낮음","score":숫자,"maxScore":숫자,"rationale":"채점 요약 및 학생 식별 근거","evidence":["원문 근거"],"confidence":"높음|보통|낮음","teacherNote":"교사가 확인할 점"}\n\n학생 원문:\n${text.slice(0,50000)}`;
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'평가 기준에 따라 채점하고, 연결되지 않은 자료에서는 원문 근거와 명렬표를 비교해 학생을 식별하세요. 식별할 수 없으면 학번이나 이름을 추측하지 않습니다. 새 학생은 후보로만 반환하고 명렬표를 직접 수정하지 않습니다.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(150000)});
+  const fullPrompt=prompt+customPromptSection(customInstructions);
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'평가 기준에 따라 채점하고, 연결되지 않은 자료에서는 원문 근거와 명렬표를 비교해 학생을 식별하세요. 식별할 수 없으면 학번이나 이름을 추측하지 않습니다. 새 학생은 후보로만 반환하고 명렬표를 직접 수정하지 않습니다.'},{role:'user',content:fullPrompt}]}),signal:AbortSignal.timeout(150000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -485,10 +515,11 @@ async function solarIdentifyAndGrade({text,rubric,roster,defaultClass,filename})
   return review;
 }
 
-async function solarGradeClassBatch({text,rubric,roster}) {
+async function solarGradeClassBatch({text,rubric,roster,customInstructions=''}) {
   const rosterText=roster.map(student=>`${student.studentId}\t${student.name}`).join('\n');
   const prompt=`아래 OCR 원문은 한 반 학생들의 수행 결과가 함께 들어 있는 하나의 PDF입니다. 원문에서 각 학생의 학번과 이름을 읽어 명렬표와 대조하고, 학생별 자료를 분리해 평가 기준에 따라 채점하세요. 명렬표에 있는 학생은 명렬표의 학번과 이름을 그대로 반환합니다. 명렬표에 없는 학생도 원문에서 학번·이름이 분명히 확인되면 학생별 결과에 포함하고, 반드시 "rosterMatch":false로 표시하세요. 학번이나 이름이 불분명한 사람은 새 학생으로 추측하지 말고 제외하세요. 한 학생의 여러 페이지는 하나로 묶습니다.\n\n평가 기준:\n${rubric.slice(0,24000)}\n\n현재 명렬표(학번\t이름):\n${rosterText}\n\n반드시 JSON 하나로 응답하세요: {"studentResults":[{"studentId":"원문에서 확인한 학번","name":"원문에서 확인한 이름","rosterMatch":true,"score":점수숫자,"maxScore":만점숫자,"rationale":"이 학생의 기준별 판단","evidence":["이 학생 원문에서 찾은 근거"],"confidence":"높음|보통|낮음","teacherNote":"확인할 점"}]}\n\nPDF OCR 원문:\n${text.slice(0,50000)}`;
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표와 대조하고 학생별로 분류합니다. 명렬표에 없는 학생은 원문에서 학번과 이름이 명확히 확인되는 경우에만 신규 후보로 구분하며 절대 명렬표에 추가하지 않습니다. 점수는 근거에 바탕을 둡니다. 한국어 JSON만 반환하세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(180000)});
+  const fullPrompt=prompt+customPromptSection(customInstructions);
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표와 대조하고 학생별로 분류합니다. 명렬표에 없는 학생은 원문에서 학번과 이름이 명확히 확인되는 경우에만 신규 후보로 구분하며 절대 명렬표에 추가하지 않습니다. 점수는 근거에 바탕을 둡니다. 한국어 JSON만 반환하세요.'},{role:'user',content:fullPrompt}]}),signal:AbortSignal.timeout(180000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -518,7 +549,15 @@ async function solarGradeClassBatch({text,rubric,roster}) {
   return {score:Math.round(average*100),maxScore:100,studentResults,pendingStudents,rationale:`PDF에서 명렬표 학생 ${studentResults.length}명과 새 학생 후보 ${pendingStudents.length}명을 분류했습니다. 새 학생은 학생 점수 탭에서 승인해야 명렬표에 추가됩니다.`,evidence:[],confidence:averageResults.every(item=>item.confidence==='높음')?'높음':'보통',teacherNote:'학생별 분류와 새 학생 후보를 원본 PDF와 대조해 확인해 주세요.',aiModel:'Upstage Document Parse + Solar Pro 4',updatedAt:new Date().toISOString()};
 }
 
-async function getCriteriaFiles(course,assessment) {
+async function getCriteriaFiles(course,assessment,layout='legacy-course') {
+  if(layout==='assessment-root'){
+    const folder=path.resolve(criteriaRoot,assessment);
+    if(!isWithin(criteriaRoot,folder))throw Object.assign(new Error('평가 기준 폴더 경로가 올바르지 않습니다.'),{status:400});
+    const files=(await walkFiles(folder)).filter(file=>!['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(file.extension.toLowerCase()));
+    if(!files.length)throw Object.assign(new Error(`평가기준/${assessment}/ 폴더에 기준 문서가 없습니다.`),{status:409});
+    const segments=[];for(const file of files){const bytes=await readFile(file.full);segments.push(`--- 평가 기준 문서 ${segments.length+1} ---\n${await extractText(file.name,bytes,mimeFor(file.extension))}`)}
+    return segments.join('\n\n').slice(0,30000);
+  }
   const courseFolder=path.resolve(criteriaRoot,course);
   const assessmentFolder=path.resolve(courseFolder,assessment);
   if(!isWithin(criteriaRoot,courseFolder)||!isWithin(criteriaRoot,assessmentFolder))throw Object.assign(new Error('평가 기준 폴더 경로가 올바르지 않습니다.'),{status:400});
@@ -545,14 +584,15 @@ async function gradeBatch(req,res) {
   if(!ids.length)return sendJson(res,400,{error:'채점할 파일을 선택해 주세요.'});
   const reviews=await readReviews();
   const selected=ids.map(id=>({id,...decodeId(id)}));
-  const roots=new Set(selected.map(file=>file.relative.split('/').slice(0,2).join('/')));
-  if(roots.size!==1)return sendJson(res,400,{error:'한 번에 같은 과목·수행평가 안의 파일만 선택해 주세요.'});
-  const [course,assessment]=selected[0].relative.split('/');
   const workspace=await scanWorkspace();
-  const matchedFiles=new Map(workspace.assessments.find(item=>item.course===course&&item.name===assessment)?.files.map(file=>[file.id,file])||[]);
-  const roster=await readCourseRoster(course);
+  const assessment=workspace.assessments.find(item=>selected.every(file=>item.files.some(candidate=>candidate.id===file.id)));
+  if(!assessment)return sendJson(res,400,{error:'한 번에 같은 수행평가 안의 파일만 선택해 주세요.'});
+  const course=assessment.course||'';
+  const roster=assessment.roster||[];
+  const matchedFiles=new Map(assessment.files.map(file=>[file.id,file]));
   let rubric;
-  try{rubric=await getCriteriaFiles(course,assessment)}catch(error){return sendJson(res,error.status||500,{error:error.message})}
+  try{rubric=await getCriteriaFiles(course,assessment.name,assessment.layout)}catch(error){return sendJson(res,error.status||500,{error:error.message})}
+  const customInstructions=String(body.customInstructions||'').slice(0,4000);
   const results=[];
   for(const file of selected){
     try{
@@ -563,15 +603,15 @@ async function gradeBatch(req,res) {
       const bytes=await readFile(file.absolute);
       const text=await extractText(path.basename(file.relative),bytes,mimeFor(path.extname(file.relative).slice(1).toUpperCase()));
       const matched=matchedFiles.get(file.id);
-      const context=fileClassContext(file.relative);
+      const context=matched?.context||assessmentFileContext(file.relative,assessment.layout);
       const className=matched?.className||resolveRosterClass(context.className,roster);
       const classRoster=className?roster.filter(student=>student.className===className):roster;
       const isClassPdf=path.extname(file.relative).toLowerCase()==='.pdf'&&!matched?.rosterMatch&&classRoster.length>0&&(context.classFolder||context.depth>=4);
       const review=matched?.rosterMatch
-        ? await solarGrade({text,rubric,filename:'자료'})
+        ? await solarGrade({text,rubric,filename:file.relative,customInstructions})
         : isClassPdf
-          ? await solarGradeClassBatch({text,rubric,roster:classRoster})
-          : await solarIdentifyAndGrade({text,rubric,roster:classRoster,defaultClass:className,filename:file.relative});
+          ? await solarGradeClassBatch({text,rubric,roster:classRoster,customInstructions})
+          : await solarIdentifyAndGrade({text,rubric,roster:classRoster,defaultClass:className,filename:file.relative,customInstructions});
       review.fileId=file.id; review.relativePath=file.relative;
       if(matched?.rosterMatch){review.studentId=matched.studentId;review.studentName=matched.student;review.className=matched.className;}
       else if(review.studentId&&review.rosterMatch){
@@ -623,12 +663,15 @@ async function approvePendingStudent(req,res) {
   const index=Number(body.pendingIndex);
   if(!Number.isInteger(index)||index<0||index>=review.pendingStudents.length)return sendJson(res,404,{error:'학생 후보를 찾을 수 없습니다.'});
   const candidate=review.pendingStudents[index];
-  const context=fileClassContext(relative);
-  const course=context.course;
+  const workspace=await scanWorkspace();
+  const assessment=workspace.assessments.find(item=>item.files.some(file=>file.relative===relative));
+  if(!assessment)return sendJson(res,404,{error:'수행평가 자료를 찾을 수 없습니다.'});
+  const context=assessment.files.find(file=>file.relative===relative).context;
+  const course=assessment.course||'';
   const studentId=String(candidate.studentId||'').trim();
   const name=String(candidate.name||'').trim();
   if(!/^\d{4,40}$/.test(studentId)||!name)return sendJson(res,400,{error:'AI가 신규 학생의 학번과 이름을 모두 정확하게 읽지 못했습니다. 이 후보는 자동 등록할 수 없습니다.'});
-  const roster=await readCourseRoster(course);
+  const roster=assessment.roster||[];
   const className=resolveRosterClass(candidate.className||context.className||'',roster)||normalizeClassName(candidate.className||context.className||'',studentId);
   if(!className)return sendJson(res,400,{error:'학생의 반을 확인할 수 없습니다. 파일을 반 폴더에 두거나 명렬표에 반 정보를 넣어 주세요.'});
   review.studentResults=Array.isArray(review.studentResults)?review.studentResults:[];
@@ -638,7 +681,8 @@ async function approvePendingStudent(req,res) {
   }
   if(roster.some(student=>student.className===className&&student.name.replace(/\s/g,'').toLowerCase()===name.replace(/\s/g,'').toLowerCase()))return sendJson(res,409,{error:'같은 반 명렬표에 같은 이름의 학생이 있습니다. 학번을 다시 확인해 주세요.'});
   const student={className,studentId,name};
-  await saveCourseRoster(course,[...roster,student]);
+  if(assessment.layout==='assessment-root')await saveAssessmentRoster(assessment.name,[...roster,student]);
+  else await saveCourseRoster(course,[...roster,student]);
   candidate.studentId=student.studentId;candidate.name=student.name;candidate.className=className;candidate.approvalRequired=false;candidate.approvedAt=new Date().toISOString();
   review.studentResults.push(candidate);review.pendingStudents.splice(index,1);
   const allResults=[...review.studentResults,...review.pendingStudents];
@@ -654,12 +698,14 @@ async function uploadCriteria(req,res) {
   const body=await readRequest(req);
   const form=await new Request('http://localhost/api/criteria',{method:'POST',headers:req.headers,body}).formData();
   const upload=form.get('file');
-  const course=String(form.get('course')||''); const assessment=String(form.get('assessment')||'');
+  const assessmentName=String(form.get('assessmentName')||form.get('assessment')||'').trim();
+  const course=String(form.get('course')||'').trim();
   if(!upload||typeof upload.arrayBuffer!=='function'||!upload.size)return sendJson(res,400,{error:'평가 기준 파일을 선택해 주세요.'});
-  for(const part of [course,assessment])if(!part||part==='.'||part==='..'||/[\\/\0]/.test(part)||part.startsWith('.'))return sendJson(res,400,{error:'과목 또는 수행평가 이름이 올바르지 않습니다.'});
+  if(!assessmentName||assessmentName==='.'||assessmentName==='..'||/[\\/\0]/.test(assessmentName)||assessmentName.startsWith('.'))return sendJson(res,400,{error:'수행평가 이름이 올바르지 않습니다.'});
+  if(course&& (course==='.'||course==='..'||/[\\/\0]/.test(course)||course.startsWith('.')))return sendJson(res,400,{error:'과목 이름이 올바르지 않습니다.'});
   const extension=path.extname(upload.name).slice(1).toLowerCase();
   if(!extensions.has(extension)||['mp4','mov','webm','avi','m4v','mp3','wav','m4a'].includes(extension))return sendJson(res,415,{error:'지원되는 평가 기준 문서를 선택해 주세요.'});
-  const destination=path.resolve(criteriaRoot,course,isClassFolder(assessment)?'':assessment);
+  const destination=path.resolve(criteriaRoot,...(course?[course,assessmentName]:[assessmentName]));
   if(!isWithin(criteriaRoot,destination))return sendJson(res,400,{error:'기준 문서 폴더가 올바르지 않습니다.'});
   await mkdir(destination,{recursive:true,mode:0o700});
   const original=path.basename(upload.name).slice(0,200);
@@ -703,7 +749,7 @@ const server=http.createServer(async(req,res)=>{
       const assessment=workspace.assessments.find(item=>item.key===key);
       if(!assessment)return sendJson(res,404,{error:'수행평가를 찾을 수 없습니다.'});
       const workbook=buildGradeWorkbook(assessment);
-      const filename=`${assessment.course}_${assessment.name}_학생별점수.xlsx`.replace(/[\\/:*?"<>|]/g,'_');
+      const filename=`${assessment.course?`${assessment.course}_`:''}${assessment.name}_학생별점수.xlsx`.replace(/[\\/:*?"<>|]/g,'_');
       res.writeHead(200,{'content-type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','content-length':workbook.length,'content-disposition':`attachment; filename="grades.xlsx"; filename*=UTF-8''${encodeURIComponent(filename)}`,'cache-control':'no-store'});
       return res.end(workbook);
     }
