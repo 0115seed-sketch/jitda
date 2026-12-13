@@ -266,11 +266,19 @@ async function scanWorkspace() {
   const list=[...assessments.values()].map(item=>{
     const roster=rosters.get(item.course)||[];
     const students=roster.map(student=>{
-      const files=item.files.filter(file=>file.rosterMatch&&file.studentId===student.studentId&&file.className===student.className);
-      const scored=files.filter(file=>file.review);
-      const score=scored.length?Math.round(scored.reduce((sum,file)=>sum+(Number(file.review.score)||0)/(Number(file.review.maxScore)||100),0)/scored.length*100):null;
+      const files=item.files.filter(file=>file.className===student.className&&(
+        (file.rosterMatch&&file.studentId===student.studentId)||
+        file.review?.studentResults?.some(result=>result.studentId===student.studentId)
+      ));
+      const contributions=[];
+      for(const file of files){
+        const bundled=file.review?.studentResults?.find(result=>result.studentId===student.studentId);
+        if(bundled)contributions.push({score:bundled.score,maxScore:bundled.maxScore});
+        else if(file.rosterMatch&&file.studentId===student.studentId&&file.review)contributions.push({score:file.review.score,maxScore:file.review.maxScore});
+      }
+      const score=contributions.length?Math.round(contributions.reduce((sum,result)=>sum+(Number(result.score)||0)/(Number(result.maxScore)||100),0)/contributions.length*100):null;
       const grade=grades[item.key]?.[`${student.className}\0${student.studentId}`]||null;
-      return {...student,score,gradedFiles:scored.length,fileCount:files.length,totalFiles:files.length,updatedAt:grade?.updatedAt||null};
+      return {...student,score,gradedFiles:contributions.length,fileCount:files.length,totalFiles:files.length,updatedAt:grade?.updatedAt||null};
     });
     return {...item,files:item.files.sort((a,b)=>a.className.localeCompare(b.className,'ko')||a.name.localeCompare(b.name,'ko')),fileCount:item.files.length,classes:[...item.classes].sort((a,b)=>a.localeCompare(b,'ko')),criteria:item.criteria.sort((a,b)=>a.name.localeCompare(b.name,'ko')),students};
   }).sort((a,b)=>a.course.localeCompare(b.course,'ko')||a.name.localeCompare(b.name,'ko'));
@@ -278,7 +286,7 @@ async function scanWorkspace() {
   const courses=[...courseNames].map(name=>({name,roster:rosters.get(name)||[],rosterCount:rosters.get(name)?.length||0,assessments:list.filter(item=>item.course===name).map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
-  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode,serverVersion:'roster-id-name-v2'};
+  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode,serverVersion:'class-pdf-roster-v3'};
 }
 
 async function syncAssessmentGrades() {
@@ -362,6 +370,34 @@ async function solarGrade({text,rubric,filename}) {
   return {score,maxScore,rationale:String(parsed.rationale||'평가 기준과 원본을 대조해 확인해 주세요.').slice(0,4000),evidence:Array.isArray(parsed.evidence)?parsed.evidence.slice(0,8).map(value=>String(value).slice(0,1200)):[],confidence:['높음','보통','낮음'].includes(parsed.confidence)?parsed.confidence:'낮음',teacherNote:String(parsed.teacherNote||'').slice(0,2000),aiModel:'Upstage Solar Pro 4 + Document Parse',updatedAt:new Date().toISOString()};
 }
 
+async function solarGradeClassBatch({text,rubric,roster}) {
+  const rosterText=roster.map(student=>`${student.studentId}\t${student.name}`).join('\n');
+  const prompt=`아래 OCR 원문은 한 반 학생들의 수행 결과가 함께 들어 있는 하나의 PDF에서 추출한 내용입니다. 명렬표의 학번·이름과 원문을 대조해 학생별 결과를 분리하고, 각 학생 자료를 아래 평가 기준으로 채점하세요. 학생을 추측해 배정하지 마세요. 원문에서 학번/이름이 분명하지 않거나 결과가 없는 학생은 출력에서 제외합니다. 한 학생의 여러 페이지는 같은 학생 자료로 묶습니다. 한 PDF 안에서 확인되는 모든 학생 결과를 반환하세요.\n\n평가 기준:\n${rubric.slice(0,24000)}\n\n이 반 명렬표(학번\t이름):\n${rosterText}\n\n반드시 JSON 하나로 응답하세요: {"studentResults":[{"studentId":"명렬표의 정확한 학번","name":"명렬표 이름","score":점수숫자,"maxScore":만점숫자,"rationale":"이 학생의 기준별 판단","evidence":["이 학생 원문에서 찾은 근거"],"confidence":"높음|보통|낮음","teacherNote":"확인할 점"}]}\n\nPDF OCR 원문:\n${text.slice(0,50000)}`;
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표에 있는 학생별로 분류합니다. 명렬표 밖의 학생은 만들지 않습니다. 학생 점수는 제시된 근거에만 바탕을 둡니다. 반환은 한국어 JSON만 사용하세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(180000)});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
+  let parsed;
+  try{parsed=JSON.parse(result?.choices?.[0]?.message?.content||'{}')}catch{throw Object.assign(new Error('Solar의 학생별 분류 결과를 읽지 못했어요.'),{status:502})}
+  const normalizedRoster=roster.map(student=>({...student,normalizedName:student.name.replace(/\s/g,'').toLowerCase()}));
+  const seen=new Set();const studentResults=[];
+  for(const raw of Array.isArray(parsed.studentResults)?parsed.studentResults:[]){
+    const id=String(raw.studentId||'').replace(/\s/g,'');
+    let student=normalizedRoster.find(item=>item.studentId===id);
+    if(!student){
+      const name=String(raw.name||'').replace(/\s/g,'').toLowerCase();
+      const matches=normalizedRoster.filter(item=>item.normalizedName===name);
+      if(matches.length===1)student=matches[0];
+    }
+    if(!student||seen.has(student.studentId))continue;
+    const maxScore=Math.min(10000,Math.max(1,Number(raw.maxScore)||100));
+    studentResults.push({studentId:student.studentId,name:student.name,className:student.className,score:Math.round(Math.min(maxScore,Math.max(0,Number(raw.score)||0))),maxScore,rationale:String(raw.rationale||'').slice(0,3000),evidence:Array.isArray(raw.evidence)?raw.evidence.slice(0,8).map(value=>String(value).slice(0,1000)):[],confidence:['높음','보통','낮음'].includes(raw.confidence)?raw.confidence:'낮음',teacherNote:String(raw.teacherNote||'').slice(0,1500)});
+    seen.add(student.studentId);
+  }
+  if(!studentResults.length)throw Object.assign(new Error('PDF에서 명렬표와 연결할 학생 결과를 찾지 못했어요. 학번·이름이 원문에서 읽히는지 확인해 주세요.'),{status:422});
+  const average=studentResults.reduce((sum,item)=>sum+item.score/item.maxScore,0)/studentResults.length;
+  return {score:Math.round(average*100),maxScore:100,studentResults,rationale:`PDF에서 ${studentResults.length}명의 결과를 명렬표와 대조해 분류했습니다. 학생별 결과를 확인해 주세요.`,evidence:[],confidence:studentResults.every(item=>item.confidence==='높음')?'높음':'보통',teacherNote:'학생별 분류와 점수를 원본 PDF와 대조해 확인해 주세요.',aiModel:'Upstage Document Parse + Solar Pro 4',updatedAt:new Date().toISOString()};
+}
+
 async function getCriteriaFiles(course,assessment) {
   const courseFolder=path.resolve(criteriaRoot,course);
   const assessmentFolder=path.resolve(courseFolder,assessment);
@@ -394,8 +430,14 @@ async function gradeBatch(req,res) {
   const [course,assessment]=selected[0].relative.split('/');
   const workspace=await scanWorkspace();
   const matchedFiles=new Map(workspace.assessments.find(item=>item.course===course&&item.name===assessment)?.files.map(file=>[file.id,file])||[]);
-  const unlinked=selected.filter(file=>!matchedFiles.get(file.id)?.rosterMatch);
-  if(unlinked.length)return sendJson(res,409,{error:`선택 파일 ${unlinked.length}개가 명렬표 학생과 연결되지 않았습니다. 파일 목록에서 학생을 먼저 지정해 주세요.`});
+  const roster=await readCourseRoster(course);
+  const unlinked=selected.filter(file=>{
+    const matched=matchedFiles.get(file.id);
+      const isPdf=path.extname(file.relative).toLowerCase()==='.pdf';
+    const className=normalizeClassName(file.relative.split('/')[2]||'');
+    return !matched?.rosterMatch&&!(isPdf&&roster.some(student=>student.className===className));
+  });
+  if(unlinked.length)return sendJson(res,409,{error:`선택 파일 ${unlinked.length}개가 명렬표 학생과 연결되지 않았습니다. 학생별 자료는 명렬표와 파일명을 확인하고, 반 전체 자료는 PDF로 올려주세요.`});
   let rubric;
   try{rubric=await getCriteriaFiles(course,assessment)}catch(error){return sendJson(res,error.status||500,{error:error.message})}
   const results=[];
@@ -407,9 +449,14 @@ async function gradeBatch(req,res) {
       if(/\.(mp4|mov|webm|avi|m4v|mp3|wav|m4a)$/i.test(file.relative))throw new Error('영상·음성 파일은 현재 자동 채점을 지원하지 않습니다.');
       const bytes=await readFile(file.absolute);
       const text=await extractText(path.basename(file.relative),bytes,mimeFor(path.extname(file.relative).slice(1).toUpperCase()));
-      const review=await solarGrade({text,rubric,filename:'자료'});
-      review.fileId=file.id; review.relativePath=file.relative;
       const matched=matchedFiles.get(file.id);
+      const className=matched?.className||normalizeClassName(file.relative.split('/')[2]||'');
+      const classRoster=roster.filter(student=>student.className===className);
+      const isClassPdf=path.extname(file.relative).toLowerCase()==='.pdf'&&classRoster.length>0;
+      const review=isClassPdf
+        ? await solarGradeClassBatch({text,rubric,roster:classRoster})
+        : await solarGrade({text,rubric,filename:'자료'});
+      review.fileId=file.id; review.relativePath=file.relative;
       if(matched?.rosterMatch){review.studentId=matched.studentId;review.studentName=matched.student;review.className=matched.className;}
       reviews[file.relative]=review;
       await saveReviews(reviews);
@@ -427,6 +474,19 @@ async function updateGrade(req,res) {
   const reviews=await readReviews();
   const review=reviews[relative];
   if(!review)return sendJson(res,404,{error:'먼저 AI 채점을 완료한 자료만 수정할 수 있습니다.'});
+  if(Array.isArray(review.studentResults)){
+    const updates=Array.isArray(body.studentResults)?new Map(body.studentResults.map(item=>[String(item.studentId),Number(item.score)])):new Map();
+    for(const studentResult of review.studentResults){
+      if(!updates.has(studentResult.studentId))continue;
+      const score=updates.get(studentResult.studentId);const maxScore=Number(studentResult.maxScore)||100;
+      if(!Number.isFinite(score)||score<0||score>maxScore)return sendJson(res,400,{error:`${studentResult.name} 점수는 0점부터 ${maxScore}점 사이로 입력해 주세요.`});
+      studentResult.score=Math.round(score);
+    }
+    review.score=Math.round(review.studentResults.reduce((sum,item)=>sum+(Number(item.score)||0)/(Number(item.maxScore)||100),0)/review.studentResults.length*100);
+    review.teacherNote=String(body.teacherNote||'').slice(0,3000);review.editedAt=new Date().toISOString();
+    await saveReviews(reviews);await syncAssessmentGrades();
+    return sendJson(res,200,{ok:true,review});
+  }
   const maxScore=Number(review.maxScore)||100;const score=Number(body.score);
   if(!Number.isFinite(score)||score<0||score>maxScore)return sendJson(res,400,{error:`0점부터 ${maxScore}점 사이로 입력해 주세요.`});
   review.score=Math.round(score);review.teacherNote=String(body.teacherNote||'').slice(0,3000);review.editedAt=new Date().toISOString();
