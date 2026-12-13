@@ -16,6 +16,7 @@ const metadataRoot = path.join(workspaceRoot, '.local-review-data');
 const reviewsPath = path.join(metadataRoot, 'reviews.json');
 const gradesPath = path.join(metadataRoot, 'grades.json');
 const mappingsPath = path.join(metadataRoot, 'file-student-mappings.json');
+let runtimeAiKey = process.env.UPSTAGE_API_KEY || '';
 const maxFileBytes = 100 * 1024 * 1024;
 const maxRequestBytes = maxFileBytes + 1024 * 1024;
 const analysisRequests = new Map();
@@ -25,6 +26,31 @@ const mimeTypes = { '.html':'text/html; charset=utf-8','.css':'text/css; charset
 function sendJson(res, status, value) {
   res.writeHead(status, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
   res.end(JSON.stringify(value));
+}
+
+function isLoopbackRequest(req) {
+  const host=String(req.headers.host||'').split(':')[0].replace(/^\[|\]$/g,'').toLowerCase();
+  if(!['localhost','127.0.0.1','::1'].includes(host))return false;
+  if(req.headers.origin){
+    try{const origin=new URL(req.headers.origin);if(!['localhost','127.0.0.1','::1'].includes(origin.hostname.toLowerCase()))return false}
+    catch{return false}
+  }
+  return true;
+}
+
+async function configureAiKey(req,res) {
+  if(previewMode||!isLoopbackRequest(req))return sendJson(res,403,{error:'API 키는 본인 컴퓨터에서 로컬 실행할 때만 설정할 수 있습니다.'});
+  if(req.method==='DELETE'){
+    runtimeAiKey='';
+    return sendJson(res,200,{ok:true,aiConfigured:false});
+  }
+  if(req.method!=='POST')return sendJson(res,405,{error:'지원하지 않는 요청입니다.'});
+  const body=await readJson(req);
+  const key=typeof body.apiKey==='string'?body.apiKey.trim():'';
+  if(!key)return sendJson(res,400,{error:'Upstage API 키를 입력해 주세요.'});
+  if(key.length>4096||/[\r\n\0]/.test(key))return sendJson(res,400,{error:'API 키 형식이 올바르지 않습니다.'});
+  runtimeAiKey=key;
+  sendJson(res,200,{ok:true,aiConfigured:true,storage:'memory-only'});
 }
 
 function crc32(bytes) {
@@ -351,7 +377,7 @@ async function scanWorkspace() {
   const courses=[...courseNames].map(name=>({name,roster:rosters.get(name)||[],rosterCount:rosters.get(name)?.length||0,assessments:list.filter(item=>item.course===name).map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
-  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,aiConfigured:Boolean(process.env.UPSTAGE_API_KEY),localRun:!previewMode,serverVersion:'secure-ai-settings-v7'};
+  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,aiConfigured:Boolean(runtimeAiKey),localRun:!previewMode,serverVersion:'inline-memory-ai-key-v10'};
 }
 
 async function syncAssessmentGrades() {
@@ -410,11 +436,11 @@ function htmlToText(html='') {
 async function extractText(filename,bytes,mimeType='application/octet-stream') {
   const extension=path.extname(filename).slice(1).toLowerCase();
   if(['txt','md','csv','tsv'].includes(extension))return bytes.toString('utf8').slice(0,60000);
-  if(!process.env.UPSTAGE_API_KEY)throw Object.assign(new Error('로컬 서버에 UPSTAGE_API_KEY를 설정해 주세요.'),{status:503});
+  if(!runtimeAiKey)throw Object.assign(new Error('Upstage API 키를 먼저 설정해 주세요.'),{status:503});
   const form=new FormData();
   form.append('document',new Blob([bytes],{type:mimeType}),`submission.${extension||'bin'}`);
   form.append('ocr','force'); form.append('model','document-parse');
-  const response=await fetch('https://api.upstage.ai/v1/document-digitization',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`},body:form,signal:AbortSignal.timeout(120000)});
+  const response=await fetch('https://api.upstage.ai/v1/document-digitization',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`},body:form,signal:AbortSignal.timeout(120000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||result?.message||`문서 인식 실패 (${response.status})`),{status:502});
   const text=result?.content?.markdown||result?.content?.text||htmlToText(result?.content?.html||'')||(Array.isArray(result?.elements)?result.elements.map(item=>htmlToText(item?.content?.html||item?.content?.text||'')).join('\n'):'');
@@ -423,9 +449,9 @@ async function extractText(filename,bytes,mimeType='application/octet-stream') {
 }
 
 async function solarGrade({text,rubric,filename}) {
-  if(!process.env.UPSTAGE_API_KEY)throw Object.assign(new Error('로컬 서버에 UPSTAGE_API_KEY를 설정해 주세요.'),{status:503});
+  if(!runtimeAiKey)throw Object.assign(new Error('Upstage API 키를 먼저 설정해 주세요.'),{status:503});
   const prompt=`학생이 제출한 평가 자료를 아래의 해당 수행평가 기준으로 채점해 주세요. 기준 문서와 학생 자료에 없는 정보는 추측하지 말고, 원문 인용으로 근거를 댑니다. 수학 풀이와 손글씨 OCR에는 오류 가능성이 있음을 고려하되, 근거가 없으면 낮은 신뢰도로 판단합니다. 교사가 결과를 확인·수정할 수 있도록 명확하게 씁니다. 이 분석은 최종 점수 판정이므로 총점과 만점을 산출하고, 실제 기준에 따라 공정하게 채점하세요. 기준이 요구하는 배점이 있으면 그대로 따르며 별도 총점이 없으면 100점 만점으로 판단합니다.\n\n반드시 JSON 하나로 응답: {"score":점수숫자,"maxScore":만점숫자,"rationale":"기준별 채점 요약","evidence":["원문에서 찾은 근거 1","근거 2"],"confidence":"높음|보통|낮음","teacherNote":"교사가 원본에서 확인할 부분"}\n\n평가기준 원문:\n${rubric.slice(0,30000)}\n\n학생 파일명: ${path.basename(filename)}\n학생 자료 OCR 원문:\n${text}`;
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'주어진 평가 기준과 학생 원문만 근거로 한국어 채점 결과를 JSON으로 반환하세요. 학생 신원이나 성격을 추론하지 마세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(120000)});
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'주어진 평가 기준과 학생 원문만 근거로 한국어 채점 결과를 JSON으로 반환하세요. 학생 신원이나 성격을 추론하지 마세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(120000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -436,10 +462,10 @@ async function solarGrade({text,rubric,filename}) {
 }
 
 async function solarIdentifyAndGrade({text,rubric,roster,defaultClass,filename}) {
-  if(!process.env.UPSTAGE_API_KEY)throw Object.assign(new Error('로컬 서버에 UPSTAGE_API_KEY를 설정해 주세요.'),{status:503});
+  if(!runtimeAiKey)throw Object.assign(new Error('Upstage API 키를 먼저 설정해 주세요.'),{status:503});
   const rosterText=roster.map(student=>`${student.className}\t${student.studentId}\t${student.name}`).join('\n')||'현재 명렬표에 학생이 없습니다.';
   const prompt=`이 문서는 아직 학생에게 연결되지 않은 수행 자료입니다. OCR 원문과 파일명을 확인해 실제 작성 학생의 학번과 이름을 식별하고, 현재 명렬표와 대조한 다음 평가 기준으로 채점하세요. 학번과 이름이 모두 확인되면 그 학생을 판정하고 점수를 내세요. 명렬표에 있으면 명렬표의 정확한 학번·이름을 반환하고 rosterMatch=true로 표시합니다. 명렬표에 없다면 원문에서 학번·이름이 분명히 읽히는 경우 점수는 정상적으로 채점하되 rosterMatch=false로 반환합니다. 명렬표 신규 등록은 하지 않습니다. 새 학생 후보는 교사 승인 대기 상태로 보관됩니다. 학번 또는 이름을 추측해서 만들지 말고, 식별이 확실하지 않으면 identityConfidence를 낮음으로 표시하고 원문 근거와 함께 채점 결과를 반환합니다.\n\n파일명: ${path.basename(filename)}\n폴더에서 파악한 반: ${defaultClass||'불명'}\n현재 명렬표(반, 학번, 이름):\n${rosterText.slice(0,12000)}\n\n평가 기준:\n${rubric.slice(0,24000)}\n\n반드시 JSON 하나로 반환: {"studentId":"학번 또는 빈 문자열","name":"이름 또는 빈 문자열","className":"명렬표에 있거나 폴더에서 확인한 반","rosterMatch":true,"identityConfidence":"높음|보통|낮음","score":숫자,"maxScore":숫자,"rationale":"채점 요약 및 학생 식별 근거","evidence":["원문 근거"],"confidence":"높음|보통|낮음","teacherNote":"교사가 확인할 점"}\n\n학생 원문:\n${text.slice(0,50000)}`;
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'평가 기준에 따라 채점하고, 연결되지 않은 자료에서는 원문 근거와 명렬표를 비교해 학생을 식별하세요. 식별할 수 없으면 학번이나 이름을 추측하지 않습니다. 새 학생은 후보로만 반환하고 명렬표를 직접 수정하지 않습니다.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(150000)});
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'평가 기준에 따라 채점하고, 연결되지 않은 자료에서는 원문 근거와 명렬표를 비교해 학생을 식별하세요. 식별할 수 없으면 학번이나 이름을 추측하지 않습니다. 새 학생은 후보로만 반환하고 명렬표를 직접 수정하지 않습니다.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(150000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -462,7 +488,7 @@ async function solarIdentifyAndGrade({text,rubric,roster,defaultClass,filename})
 async function solarGradeClassBatch({text,rubric,roster}) {
   const rosterText=roster.map(student=>`${student.studentId}\t${student.name}`).join('\n');
   const prompt=`아래 OCR 원문은 한 반 학생들의 수행 결과가 함께 들어 있는 하나의 PDF입니다. 원문에서 각 학생의 학번과 이름을 읽어 명렬표와 대조하고, 학생별 자료를 분리해 평가 기준에 따라 채점하세요. 명렬표에 있는 학생은 명렬표의 학번과 이름을 그대로 반환합니다. 명렬표에 없는 학생도 원문에서 학번·이름이 분명히 확인되면 학생별 결과에 포함하고, 반드시 "rosterMatch":false로 표시하세요. 학번이나 이름이 불분명한 사람은 새 학생으로 추측하지 말고 제외하세요. 한 학생의 여러 페이지는 하나로 묶습니다.\n\n평가 기준:\n${rubric.slice(0,24000)}\n\n현재 명렬표(학번\t이름):\n${rosterText}\n\n반드시 JSON 하나로 응답하세요: {"studentResults":[{"studentId":"원문에서 확인한 학번","name":"원문에서 확인한 이름","rosterMatch":true,"score":점수숫자,"maxScore":만점숫자,"rationale":"이 학생의 기준별 판단","evidence":["이 학생 원문에서 찾은 근거"],"confidence":"높음|보통|낮음","teacherNote":"확인할 점"}]}\n\nPDF OCR 원문:\n${text.slice(0,50000)}`;
-  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${process.env.UPSTAGE_API_KEY}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표와 대조하고 학생별로 분류합니다. 명렬표에 없는 학생은 원문에서 학번과 이름이 명확히 확인되는 경우에만 신규 후보로 구분하며 절대 명렬표에 추가하지 않습니다. 점수는 근거에 바탕을 둡니다. 한국어 JSON만 반환하세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(180000)});
+  const response=await fetch('https://api.upstage.ai/v1/chat/completions',{method:'POST',headers:{authorization:`Bearer ${runtimeAiKey}`,'content-type':'application/json'},body:JSON.stringify({model:'solar-pro-4',temperature:0.1,response_format:{type:'json_object'},messages:[{role:'system',content:'한 PDF 안의 학생 작업을 명렬표와 대조하고 학생별로 분류합니다. 명렬표에 없는 학생은 원문에서 학번과 이름이 명확히 확인되는 경우에만 신규 후보로 구분하며 절대 명렬표에 추가하지 않습니다. 점수는 근거에 바탕을 둡니다. 한국어 JSON만 반환하세요.'},{role:'user',content:prompt}]}),signal:AbortSignal.timeout(180000)});
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw Object.assign(new Error(result?.error?.message||`Solar 요청 실패 (${response.status})`),{status:502});
   let parsed;
@@ -513,7 +539,7 @@ function mimeFor(extension) {
 
 async function gradeBatch(req,res) {
   if(previewMode)return sendJson(res,403,{error:'개인 자료 채점은 본인 컴퓨터의 로컬 실행에서만 가능합니다.'});
-  if(!process.env.UPSTAGE_API_KEY)return sendJson(res,503,{error:'로컬 서버에 Upstage API 키를 설정해 주세요.'});
+  if(!runtimeAiKey)return sendJson(res,503,{error:'Upstage API 키를 먼저 설정해 주세요.'});
   const body=await readJson(req);
   const ids=Array.isArray(body.fileIds)?[...new Set(body.fileIds)].slice(0,30):[];
   if(!ids.length)return sendJson(res,400,{error:'채점할 파일을 선택해 주세요.'});
@@ -669,6 +695,7 @@ const server=http.createServer(async(req,res)=>{
   try{
     const url=new URL(req.url,`http://${req.headers.host||'localhost'}`);
     if(url.pathname==='/api/workspace'&&req.method==='GET')return sendJson(res,200,previewMode?{courses:[],assessments:[],assessmentCount:0,courseCount:0,fileCount:0,storageUsedBytes:0,criteriaBytes:0,localRun:false}:await scanWorkspace());
+    if(url.pathname==='/api/ai-key'&&(req.method==='POST'||req.method==='DELETE'))return await configureAiKey(req,res);
     if(url.pathname==='/api/grades.xlsx'&&req.method==='GET'){
       if(previewMode)return sendJson(res,403,{error:'Excel 다운로드는 로컬 실행에서만 가능합니다.'});
       const key=url.searchParams.get('assessment');
