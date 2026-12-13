@@ -107,7 +107,7 @@ function parseRoster(text) {
   const first=rows[0].map(normalize);
   const indexes={};
   for(const [field,names] of Object.entries(aliases))indexes[field]=first.findIndex(value=>names.includes(value));
-  const hasHeader=indexes.studentId>=0&&indexes.name>=0;
+  const hasHeader=indexes.studentId>=0&&indexes.name>=0&&rows[0].some(value=>/[가-힣]/.test(value));
   const data=hasHeader?rows.slice(1):rows;
   const seen=new Set();const roster=[];
   for(const values of data){
@@ -142,7 +142,7 @@ async function saveCourseRoster(course,roster) {
   const folder=path.resolve(materialsRoot,course);
   if(!isWithin(materialsRoot,folder)||folder===materialsRoot)throw Object.assign(new Error('과목 폴더 이름이 올바르지 않습니다.'),{status:400});
   await mkdir(folder,{recursive:true,mode:0o700});
-  const text=['반,학번,이름',...roster.map(student=>[student.className,student.studentId,student.name].map(encodeCsvCell).join(','))].join('\r\n')+'\r\n';
+  const text=['학번,이름',...roster.map(student=>[student.studentId,student.name].map(encodeCsvCell).join(','))].join('\r\n')+'\r\n';
   await writeFile(path.join(folder,'명렬표.csv'),text,{mode:0o600});
 }
 
@@ -278,7 +278,7 @@ async function scanWorkspace() {
   const courses=[...courseNames].map(name=>({name,roster:rosters.get(name)||[],rosterCount:rosters.get(name)?.length||0,assessments:list.filter(item=>item.course===name).map(item=>({key:item.key,name:item.name,fileCount:item.files.length}))})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));
   const storageUsedBytes=materialFiles.reduce((sum,item)=>sum+item.size,0);
   const criteriaBytes=criteriaFiles.reduce((sum,item)=>sum+item.size,0);
-  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode};
+  return {courses,assessments:list,assessmentCount:list.length,courseCount:courses.length,fileCount:materialFiles.length,storageUsedBytes,criteriaBytes,localRun:!previewMode,serverVersion:'roster-id-name-v2'};
 }
 
 async function syncAssessmentGrades() {
@@ -487,7 +487,7 @@ const server=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/api/roster'&&req.method==='POST')return await receiveRoster(req,res);
     if(url.pathname==='/api/file-student'&&req.method==='PATCH')return await updateFileStudent(req,res);
-    if(url.pathname==='/api/open-folder'&&req.method==='POST')return openFolderInExplorer(res);
+    if(url.pathname==='/api/open-folder'&&(req.method==='GET'||req.method==='POST'))return openFolderInExplorer(res);
     if(url.pathname==='/api/criteria'&&req.method==='POST')return await uploadCriteria(req,res);
     if(url.pathname==='/api/review'&&req.method==='PATCH')return await updateGrade(req,res);
     if(req.method!=='GET'&&req.method!=='HEAD')return sendJson(res,405,{error:'지원하지 않는 요청입니다.'});
